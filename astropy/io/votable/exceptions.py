@@ -95,7 +95,7 @@ def _suppressed_warning(warning, config, stacklevel=2):
         warn(warning, stacklevel=stacklevel + 1)
 
 
-def warn_or_raise(
+def warn_or_raise(  # ruff: ignore[PLR0917]
     warning_class, exception_class=None, args=(), config=None, pos=None, stacklevel=1
 ):
     """
@@ -156,7 +156,7 @@ def vo_warn(warning_class, args=(), config=None, pos=None, stacklevel=1):
         _suppressed_warning(warning, config, stacklevel=stacklevel + 1)
 
 
-def warn_unknown_attrs(element, attrs, config, pos, good_attr=[], stacklevel=1):
+def warn_unknown_attrs(element, attrs, config, pos, good_attr=[], stacklevel=1):  # ruff: ignore[PLR0917]
     for attr in attrs:
         if attr not in good_attr:
             vo_warn(W48, (attr, element), config, pos, stacklevel=stacklevel + 1)
@@ -649,21 +649,21 @@ class W19(VOTableSpecWarning):
 class W20(VOTableSpecWarning):
     """
     If no version number is explicitly given in the VOTable file, the
-    parser assumes it is written to the VOTable 1.1 specification.
+    parser assumes it is written to the VOTable 1.4 specification.
     """
 
     message_template = "No version number specified in file.  Assuming {}"
-    default_args = ("1.1",)
+    default_args = ("1.4",)
 
 
 class W21(UnimplementedWarning):
     """
     Unknown issues may arise using ``astropy.io.votable`` with VOTable files
-    from a version not in 1.1 through 1.5.
+    from a version not in 1.1 through 1.6.
     """
 
     message_template = (
-        "astropy.io.votable is designed for VOTable versions 1.1 through 1.5,"
+        "astropy.io.votable is designed for VOTable versions 1.1 through 1.6,"
         " but this file is {}"
     )
     default_args = ("x",)
@@ -1133,8 +1133,8 @@ class W54(VOTableSpecWarning):
 class W55(VOTableSpecWarning):
     """
     When non-ASCII characters are detected when reading
-    a TABLEDATA value for a FIELD with ``datatype="char"``, we
-    can issue this warning.
+    a value for a FIELD with ``datatype="char"`` in a file older than
+    VOTable 1.6, we can issue this warning.
     """
 
     message_template = (
@@ -1168,6 +1168,84 @@ class W57(VOTableSpecWarning):
     """
 
     message_template = "refposition only allowed on VOTABLE v1.5 and greater"
+
+
+class W58(VOTableSpecWarning):
+    """
+    The value of an attribute declared as ``xs:token`` in the VOTable
+    schema, such as ``name``, may not be read back as it was written.
+
+    VOTable states that the blanks and spaces in such an attribute are not
+    meaningful: no leading or trailing space, and no two spaces in a row.
+    The underlying XML Schema type also excludes tabs, line feeds, and
+    carriage returns.  A value carrying any of this is not rejected and the
+    document still validates, but readers differ over whether they remove
+    it, so the value is not portable.
+
+    **References**: `1.5
+    <https://www.ivoa.net/documents/VOTable/20250116/REC-VOTable-1.5.html#tth_sEc3.2>`__,
+    `XML Schema Part 2 <https://www.w3.org/TR/xmlschema-2/#token>`__,
+    `XML 1.0 section 3.3.3 <https://www.w3.org/TR/xml/#AVNormalize>`__
+    """
+
+    message_template = (
+        "{} attribute '{}' may not round trip: whitespace is not "
+        "significant in an xs:token attribute"
+    )
+    default_args = ("name", "x")
+
+
+class W59(VOTableSpecWarning):
+    """
+    The ``unicodeChar`` datatype is deprecated as of VOTable 1.6.
+    Use ``char`` (UTF-8 encoded) instead.
+    """
+
+    message_template = (
+        'FIELD ({}) has datatype="unicodeChar" which is deprecated in VOTable 1.6+; '
+        'use datatype="char" with UTF-8 encoding instead'
+    )
+    default_args = ("",)
+
+
+class W60(VOTableSpecWarning):
+    """
+    Binary data for a FIELD with ``datatype="char"`` is not valid UTF-8.
+    The invalid bytes are replaced with U+FFFD.
+    """
+
+    message_template = (
+        'FIELD ({}) has datatype="char" but contains bytes that are not valid '
+        "UTF-8 ({!r}); they have been replaced"
+    )
+    default_args = ("", b"")
+
+
+class W61(VOTableSpecWarning):
+    """
+    From VOTable 1.6, ``width`` on a ``char`` FIELD is the maximum number of
+    characters, and the column is sized to it. Longer values are truncated.
+    """
+
+    message_template = (
+        'FIELD ({}) has width="{}" but contains a longer value ({}); '
+        "it will be truncated"
+    )
+    default_args = ("", "", "")
+
+
+class W62(VOTableSpecWarning):
+    """
+    Characters outside the Unicode Basic Multilingual Plane are not allowed
+    in ``unicodeChar``. They are written as UTF-16 surrogate pairs anyway.
+    Use ``datatype="char"`` instead.
+    """
+
+    message_template = (
+        'FIELD ({}) has datatype="unicodeChar" but value ({}) contains '
+        "characters outside the Basic Multilingual Plane"
+    )
+    default_args = ("", "")
 
 
 class E01(VOWarning, ValueError):

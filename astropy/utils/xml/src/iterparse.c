@@ -42,6 +42,16 @@
 #undef CLAMP
 #define CLAMP(x, low, high) (((x) > (high)) ? (high) : (((x) < (low)) ? (low) : (x)))
 
+/* expat 2.9.0 deprecates the line and column functions in favor of 64-bit
+   versions, but a system expat (ASTROPY_USE_SYSTEM_EXPAT) may be older. */
+#if XML_MAJOR_VERSION > 2 || (XML_MAJOR_VERSION == 2 && XML_MINOR_VERSION >= 9)
+#define GET_LINE_NUMBER XML_GetCurrentLineNumber64
+#define GET_COLUMN_NUMBER XML_GetCurrentColumnNumber64
+#else
+#define GET_LINE_NUMBER XML_GetCurrentLineNumber
+#define GET_COLUMN_NUMBER XML_GetCurrentColumnNumber
+#endif
+
 static Py_ssize_t next_power_of_2(Py_ssize_t n)
 {
     /* Calculate the next-higher power of two that is >= 'n' */
@@ -78,24 +88,23 @@ static Py_ssize_t next_power_of_2(Py_ssize_t n)
     return n;
 }
 
-/******************************************************************************
- * Python version compatibility macros
- ******************************************************************************/
-
-#if BYTEORDER == 1234
-#define TD_AS_INT 0x00004454
-#define TD_AS_INT_MASK 0x00ffffff
-#else
-#define TD_AS_INT 0x54440000
-#define TD_AS_INT_MASK 0xffffff00
-#endif
+/* TD is by far the most frequent element name in a large VOTABLE file, so
+   both element handlers below return a cached string for it rather than
+   building a new one for every table cell.  That saves a few percent of the
+   time spent reading a TABLEDATA file. */
+static inline int name_is_td(const XML_Char *name)
+{
+    return name[0] == 'T' && name[1] == 'D' && name[2] == '\0';
+}
 
 
 /******************************************************************************
  * IterParser type
  ******************************************************************************/
 typedef struct {
+#ifndef Py_TARGET_ABI3T
     PyObject_HEAD
+#endif
     XML_Parser parser; /* The expat parser */
     int done;          /* True when expat parser has read to EOF */
 
@@ -134,6 +143,15 @@ typedef struct {
     PyObject *td_singleton;   /* String "TD" */
     PyObject *read_args;      /* (buffersize) */
 } IterParser;
+
+PyObject *IterParserType = NULL;
+
+#ifdef Py_TARGET_ABI3T
+#define GET_IterParser_DATA(o) \
+    ((IterParser *)PyObject_GetTypeData(o, (PyTypeObject *)IterParserType))
+#else
+#define GET_IterParser_DATA(o) ((IterParser *)o)
+#endif
 
 /******************************************************************************
  * Tuple queue
@@ -270,6 +288,38 @@ static void text_clear(IterParser *self)
     self->text_size = 0;
 }
 
+/*
+ * Size above which the text buffer is freed once an element's text has been
+ * handed over.  Below it, keeping the buffer avoids reallocating it for every
+ * element.
+ */
+#define TEXT_KEEP_MAX (1 << 20)
+
+/*
+ * Erase the text buffer once its content has been handed to Python.
+ *
+ * The text of a single element, such as the base64 STREAM of a VOTable
+ * BINARY table, can grow the buffer to gigabytes.  A buffer that has
+ * grown past TEXT_KEEP_MAX is therefore swapped for a small one,
+ * rather than being held until the parser is freed.
+ */
+static void text_release(IterParser *self)
+{
+    XML_Char *small = NULL;
+
+    if (self->text_alloc > TEXT_KEEP_MAX && self->text_alloc > self->buffersize) {
+        small = malloc((size_t)self->buffersize * sizeof(XML_Char));
+        /* If that fails, keep using the large buffer */
+        if (small != NULL) {
+            free(self->text);
+            self->text = small;
+            self->text_alloc = self->buffersize;
+        }
+    }
+
+    text_clear(self);
+}
+
 /******************************************************************************
  * XML event handling
  ******************************************************************************/
@@ -346,13 +396,7 @@ static void startElement(IterParser *self, const XML_Char *name, const XML_Char 
         Py_INCREF(Py_True);
         PyTuple_SetItem(tuple, 0, Py_True);
 
-        /* This is an egregious but effective optimization.  Since by
-           far the most frequently occurring element name in a large
-           VOTABLE file is TD, we explicitly check for it here with
-           integer comparison to avoid the lookup in the interned
-           string table in PyString_InternFromString, and return a
-           singleton string for "TD" */
-        if ((*(int *)name & TD_AS_INT_MASK) == TD_AS_INT) {
+        if (name_is_td(name)) {
             Py_INCREF(self->td_singleton);
             PyTuple_SetItem(tuple, 1, self->td_singleton);
         }
@@ -402,8 +446,8 @@ static void startElement(IterParser *self, const XML_Char *name, const XML_Char 
         PyTuple_SetItem(tuple, 2, pyatts);
         pyatts = NULL;
 
-        self->last_line = (unsigned long)XML_GetCurrentLineNumber(self->parser);
-        self->last_col = (unsigned long)XML_GetCurrentColumnNumber(self->parser);
+        self->last_line = (unsigned long)GET_LINE_NUMBER(self->parser);
+        self->last_col = (unsigned long)GET_COLUMN_NUMBER(self->parser);
 
         pos = make_pos(self);
         if (pos == NULL) {
@@ -463,13 +507,7 @@ static void endElement(IterParser *self, const XML_Char *name)
         Py_INCREF(Py_False);
         PyTuple_SetItem(tuple, 0, Py_False);
 
-        /* This is an egregious but effective optimization.  Since by
-           far the most frequently occurring element name in a large
-           VOTABLE file is TD, we explicitly check for it here with
-           integer comparison to avoid the lookup in the interned
-           string table in PyString_InternFromString, and return a
-           singleton string for "TD" */
-        if ((*(int *)name & TD_AS_INT_MASK) == TD_AS_INT) {
+        if (name_is_td(name)) {
             Py_INCREF(self->td_singleton);
             PyTuple_SetItem(tuple, 1, self->td_singleton);
         }
@@ -497,6 +535,10 @@ static void endElement(IterParser *self, const XML_Char *name)
         }
         PyTuple_SetItem(tuple, 2, pytext);
         pytext = NULL;
+
+        /* The text belongs to this element alone.  Clearing it here stops
+           the end events of its ancestors from each carrying a copy. */
+        text_release(self);
 
         pos = make_pos(self);
         if (pos == NULL) {
@@ -537,8 +579,8 @@ static void characterData(IterParser *self, const XML_Char *text, int len)
     }
 
     if (self->text_size == 0) {
-        self->last_line = (unsigned long)XML_GetCurrentLineNumber(self->parser);
-        self->last_col = (unsigned long)XML_GetCurrentColumnNumber(self->parser);
+        self->last_line = (unsigned long)GET_LINE_NUMBER(self->parser);
+        self->last_col = (unsigned long)GET_COLUMN_NUMBER(self->parser);
     }
 
     if (self->keep_text) {
@@ -616,8 +658,8 @@ static void xmlDecl(
         PyTuple_SetItem(tuple, 2, attrs);
         attrs = NULL;
 
-        self->last_line = (unsigned long)XML_GetCurrentLineNumber(self->parser);
-        self->last_col = (unsigned long)XML_GetCurrentColumnNumber(self->parser);
+        self->last_line = (unsigned long)GET_LINE_NUMBER(self->parser);
+        self->last_col = (unsigned long)GET_COLUMN_NUMBER(self->parser);
 
         pos = make_pos(self);
         if (pos == NULL) {
@@ -648,10 +690,10 @@ fail:
  * The object itself is an iterator, just return self for "iter(self)"
  * on the Python side.
  */
-static PyObject *IterParser_iter(IterParser *self)
+static PyObject *IterParser_iter(PyObject *self)
 {
-    Py_INCREF((PyObject *)self);
-    return (PyObject *)self;
+    Py_INCREF(self);
+    return self;
 }
 
 /*
@@ -665,11 +707,12 @@ static PyObject *IterParser_iter(IterParser *self)
  * later thrown once the queue is emptied, otherwise the exception is
  * raised "too early" in queue order.
  */
-static PyObject *IterParser_next(IterParser *self)
+static PyObject *IterParser_next(PyObject *selfO)
 {
     PyObject *data = NULL;
     XML_Char *buf;
     Py_ssize_t buflen;
+    IterParser *self = GET_IterParser_DATA(selfO);
 
     /* Is there anything in the queue to return? */
     if (self->queue_read_idx < self->queue_write_idx) {
@@ -749,8 +792,8 @@ static PyObject *IterParser_next(IterParser *self)
             PyErr_Format(
                 PyExc_ValueError,
                 "%lu:%lu: %s",
-                XML_GetCurrentLineNumber(self->parser),
-                XML_GetCurrentColumnNumber(self->parser),
+                (unsigned long)GET_LINE_NUMBER(self->parser),
+                (unsigned long)GET_COLUMN_NUMBER(self->parser),
                 XML_ErrorString(XML_GetErrorCode(self->parser))
             );
             goto fail;
@@ -799,14 +842,16 @@ fail:
 
 /* To support cyclical garbage collection, all PyObject's must be
    visited. */
-static int IterParser_traverse(IterParser *self, visitproc visit, void *arg)
+static int IterParser_traverse(PyObject *selfO, visitproc visit, void *arg)
 {
     int vret;
     Py_ssize_t read_index;
 
     // Heap types must visit their type
     // see https://docs.python.org/3/c-api/typeobj.html#c.PyTypeObject.tp_traverse
-    Py_VISIT((PyObject *)Py_TYPE((PyObject *)self));
+    Py_VISIT((PyObject *)Py_TYPE(selfO));
+
+    IterParser *self = GET_IterParser_DATA(selfO);
 
     read_index = self->queue_read_idx;
     while (read_index < self->queue_write_idx) {
@@ -876,9 +921,10 @@ static int IterParser_traverse(IterParser *self, visitproc visit, void *arg)
 }
 
 /* To support cyclical garbage collection */
-static int IterParser_clear(IterParser *self)
+static int IterParser_clear(PyObject *selfO)
 {
     PyObject *tmp;
+    IterParser *self = GET_IterParser_DATA(selfO);
 
     while (self->queue_read_idx < self->queue_write_idx) {
         tmp = self->queue[self->queue_read_idx];
@@ -926,9 +972,10 @@ static int IterParser_clear(IterParser *self)
  * Deallocate the IterParser object.  For the internal PyObject*, just
  * punt to IterParser_clear.
  */
-static void IterParser_dealloc(IterParser *self)
+static void IterParser_dealloc(PyObject *selfO)
 {
-    IterParser_clear(self);
+    IterParser_clear(selfO);
+    IterParser *self = GET_IterParser_DATA(selfO);
 
     free(self->buffer);
     self->buffer = NULL;
@@ -941,9 +988,9 @@ static void IterParser_dealloc(IterParser *self)
         self->parser = NULL;
     }
 
-    PyTypeObject *type = Py_TYPE((PyObject *)self);
+    PyTypeObject *type = Py_TYPE(selfO);
     freefunc free_func = PyType_GetSlot(type, Py_tp_free);
-    free_func((PyObject *)self);
+    free_func(selfO);
 }
 
 /*
@@ -952,11 +999,12 @@ static void IterParser_dealloc(IterParser *self)
 
 static PyObject *IterParser_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
 {
-    IterParser *self = NULL;
+    PyObject *selfO = NULL;
 
     allocfunc alloc_func = PyType_GetSlot(type, Py_tp_alloc);
-    self = (IterParser *)alloc_func(type, 0);
-    if (self != NULL) {
+    selfO = alloc_func(type, 0);
+    if (selfO != NULL) {
+        IterParser *self = GET_IterParser_DATA(selfO);
         self->parser = NULL;
         self->fd = NULL;
         self->file = -1;
@@ -980,7 +1028,7 @@ static PyObject *IterParser_new(PyTypeObject *type, PyObject *args, PyObject *kw
         self->error_traceback = NULL;
     }
 
-    return (PyObject *)self;
+    return selfO;
 }
 
 /*
@@ -991,11 +1039,12 @@ static PyObject *IterParser_new(PyTypeObject *type, PyObject *args, PyObject *kw
  *    *fd*: A Python file object or a callable object
  *    *buffersize*: The size of the read buffer
  */
-static int IterParser_init(IterParser *self, PyObject *args, PyObject *kwds)
+static int IterParser_init(PyObject *selfO, PyObject *args, PyObject *kwds)
 {
     PyObject *fd = NULL;
     PyObject *read = NULL;
     Py_ssize_t buffersize = 1 << 14;
+    IterParser *self = GET_IterParser_DATA(selfO);
 
     static char *kwlist[] = {"fd", "buffersize", NULL};
     if (!PyArg_ParseTupleAndKeywords(
@@ -1117,26 +1166,28 @@ static PyMethodDef IterParser_methods[] = {
 
 static PyType_Spec IterParserType_spec = {
     .name = "astropy.utils.xml._iterparser.IterParser",
+#ifdef Py_TARGET_ABI3T
+    .basicsize = -(Py_ssize_t)sizeof(IterParser), // negative size indicates opaque PyObject
+#else
     .basicsize = sizeof(IterParser),
+#endif
     .itemsize = 0,
     .flags =
         Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE,
     .slots = (PyType_Slot[]){
-        {Py_tp_dealloc, (destructor)IterParser_dealloc},
+        {Py_tp_dealloc, IterParser_dealloc},
         {Py_tp_doc, "IterParser objects"},
-        {Py_tp_traverse, (traverseproc)IterParser_traverse},
-        {Py_tp_clear, (inquiry)IterParser_clear},
-        {Py_tp_iter, (getiterfunc)IterParser_iter},
-        {Py_tp_iternext, (iternextfunc)IterParser_next},
+        {Py_tp_traverse, IterParser_traverse},
+        {Py_tp_clear, IterParser_clear},
+        {Py_tp_iter, IterParser_iter},
+        {Py_tp_iternext, IterParser_next},
         {Py_tp_methods, IterParser_methods},
         {Py_tp_members, IterParser_members},
-        {Py_tp_init, (initproc)IterParser_init},
+        {Py_tp_init, IterParser_init},
         {Py_tp_new, IterParser_new},
         {0, NULL},
     },
 };
-
-PyObject *IterParserType = NULL;
 
 /******************************************************************************
  * XML escaping

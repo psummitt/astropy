@@ -31,6 +31,7 @@ from .settings import (
     COMPRESSION_TYPES,
     DEFAULT_COMPRESSION_TYPE,
     DEFAULT_DITHER_SEED,
+    DEFAULT_GZIP_LEVEL,
     DEFAULT_HCOMP_SCALE,
     DEFAULT_HCOMP_SMOOTH,
     DEFAULT_QUANTIZE_LEVEL,
@@ -65,6 +66,7 @@ class CompImageHDU(ImageHDU):
         uint=True,
         scale_back=None,
         bintable=None,
+        gzip_level=DEFAULT_GZIP_LEVEL,
     ):
         """
         Parameters
@@ -110,6 +112,36 @@ class CompImageHDU(ImageHDU):
             Random seed to use for dithering; can be either an integer in the
             range 1 to 1000 (inclusive), ``DITHER_SEED_CLOCK`` (0; default), or
             ``DITHER_SEED_CHECKSUM`` (-1); see note below
+
+        gzip_level : int, optional
+            Compression level to use for gzip. This should be an integer
+            between 0 and 9, where 0 means no compression, 1 means the fastest,
+            lightest compression, and 9 means the slowest, best compression.
+
+        do_not_scale_image_data : bool, optional
+            If `True`, image data is not scaled using BSCALE/BZERO values
+            when read. (default: False)
+
+        uint : bool, optional
+            Interpret signed integer data where ``BZERO`` is the
+            central value and ``BSCALE == 1`` as unsigned integer
+            data.  For example, ``int16`` data with ``BZERO = 32768``
+            and ``BSCALE = 1`` would be treated as ``uint16`` data.
+            (default: True)
+
+        scale_back : bool, optional
+            If `True`, when saving changes to a file that contained scaled
+            image data, restore the data to the original type and reapply the
+            original BSCALE/BZERO values.  This could lead to loss of accuracy
+            if scaling back to integer values after performing floating point
+            operations on the data.  Pseudo-unsigned integers are automatically
+            rescaled unless scale_back is explicitly set to `False`.
+            (default: None)
+
+        bintable : `~astropy.io.fits.BinTableHDU`, optional
+            The binary table HDU holding the compressed data, used when
+            reading a compressed image from a file. Not normally given by
+            users.
 
         Notes
         -----
@@ -271,6 +303,13 @@ class CompImageHDU(ImageHDU):
         compression_type = CMTYPE_ALIASES.get(compression_type, compression_type)
 
         self._bintable = None
+
+        if _is_int(gzip_level) and 0 <= gzip_level <= 9:
+            self.gzip_level = gzip_level
+        else:
+            raise ValueError(
+                "gzip_level should be an integer between 0 and 9, inclusive"
+            )
 
         if data is DELAYED or bintable is not None:
             # NOTE: for now we don't ever read in CompImageHDU directly from
@@ -547,7 +586,11 @@ class CompImageHDU(ImageHDU):
             return
 
         heap = compress_image_data(
-            self.data, self.compression_type, bintable.header, bintable.columns
+            self.data,
+            self.compression_type,
+            bintable.header,
+            bintable.columns,
+            gzip_level=self.gzip_level,
         )
 
         dtype = bintable.columns.dtype.newbyteorder(">")

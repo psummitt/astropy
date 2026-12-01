@@ -8,24 +8,27 @@ library.
 
 from __future__ import annotations
 
-import math
 import warnings
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, NewType
 
 import numpy as np
+import numpy.typing as npt
 
+from astropy.units.typing import UnitLike
 from astropy.utils.compat.optional_deps import HAS_NARWHALS, HAS_PANDAS
 
+from ._column_mixins import _get_string_fill_value
 from .column import Column, MaskedColumn
+from .table import Table
 
 __all__ = ["from_df", "from_pandas", "to_df", "to_pandas"]
 
 if TYPE_CHECKING:
+    from narwhals import Implementation
     from narwhals.typing import EagerAllowed, IntoBackend
-    from units.typing import UnitLike
-
-    from .table import Table
+    from pandas import DataFrame
+    from pandas.arrays import IntegerArray
 
 # Sentinel value to indicate pandas-like backend validation
 PandasLikeSentinel = NewType("PandasLikeSentinel", object)  # Custom type
@@ -35,7 +38,9 @@ PANDAS_LIKE: PandasLikeSentinel = PandasLikeSentinel(object())
 INTEGER_DTYPE_KINDS = frozenset({"u", "i"})
 
 
-def _pandas_nullable_int_array(data, mask):
+def _pandas_nullable_int_array(
+    data: npt.ArrayLike, mask: npt.ArrayLike
+) -> IntegerArray:
     """Make a pandas nullable integer array from integer ``data`` and ``mask``.
 
     The obvious ways of getting a masked integer column into pandas (letting
@@ -89,7 +94,7 @@ def _encode_mixins(tbl: Table) -> Table:
     return encode_tbl
 
 
-def _get_backend_impl(backend: str):
+def _get_backend_impl(backend: str) -> Implementation:
     """Get the narwhals backend implementation."""
     if not HAS_NARWHALS:
         raise ModuleNotFoundError(
@@ -203,7 +208,7 @@ def to_df(
     backend: str,
     index: bool | str | None = None,
     use_nullable_int: bool = True,
-):
+) -> Any:
     """Convert an Astropy Table to a DataFrame using the specified backend."""
     if not HAS_NARWHALS:
         raise ModuleNotFoundError(
@@ -380,16 +385,11 @@ def from_df(
         # Handle string-like columns
         elif isinstance(dtype, (nw.String, nw.Binary, nw.Object)):
             if data.dtype.kind == "O":
-                ts = (str, bytes)
-                # If all elements of an object array are string-like or None or np.nan
-                # then coerce back to a native numpy str/unicode array.
-                if all((x is None) or isinstance(x, ts) or math.isnan(x) for x in data):
-                    # Force any missing (null) values to b''.  Numpy will
-                    # upcast to str/unicode as needed. We go via a list to
-                    # avoid replacing objects in a view of the pandas array and
-                    # to ensure numpy initializes to string or bytes correctly.
+                # Build a new list since ``data`` may be a view of the dataframe.
+                fill = _get_string_fill_value(data)
+                if fill is not None:
                     data = np.array(
-                        [b"" if m else d for (d, m) in zip(data, nw_mask.to_numpy())]
+                        [fill if m else d for (d, m) in zip(data, nw_mask.to_numpy())]
                     )
 
         if nw_mask.any():
@@ -404,7 +404,7 @@ def from_df(
 
 def to_pandas(
     table: Table, *, index: bool | str | None = None, use_nullable_int: bool = True
-):
+) -> DataFrame:
     """Convert an Astropy Table to a pandas DataFrame.
 
     This mirrors the previous DataFrameConverter.to_pandas method but as a
@@ -521,16 +521,10 @@ def from_pandas(
             continue
 
         if data.dtype.kind == "O":
-            # If all elements of an object array are string-like or np.nan
-            # then coerce back to a native numpy str/unicode array.
-            string_types = (str, bytes)
-            nan = np.nan
-            if all(isinstance(x, string_types) or x is nan for x in data):
-                # Force any missing (null) values to b''.  Numpy will
-                # upcast to str/unicode as needed. We go via a list to
-                # avoid replacing objects in a view of the pandas array and
-                # to ensure numpy initializes to string or bytes correctly.
-                data = np.array([b"" if m else d for (d, m) in zip(data, mask)])
+            # Build a new list since ``data`` may be a view of the dataframe.
+            fill = _get_string_fill_value(data, legacy_pandas=True)
+            if fill is not None:
+                data = np.array([fill if m else d for (d, m) in zip(data, mask)])
 
         # Numpy datetime64
         if data.dtype.kind == "M":

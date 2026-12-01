@@ -47,12 +47,17 @@ from astropy import log
 from astropy import units as u
 from astropy.io import fits
 from astropy.utils.exceptions import (
-    AstropyDeprecationWarning,
     AstropyUserWarning,
     AstropyWarning,
 )
+from astropy.utils.shapes import simplify_basic_index
 
 from . import docstrings
+from ._distortion_lookup import (
+    _inherit_primary_prior_distortion,
+    _LookupTableMixin,
+    _remove_lookup_keywords,
+)
 from ._wcs import (
     PRJ_CODES,
     PRJ_CONIC,
@@ -252,7 +257,7 @@ _WCS_TPD_WARN_LT74 = Version(WCSLIB_VERSION) < Version("7.4")
 
 
 # Set coordinate extraction callback for WCS -TAB:
-def _load_tab_bintable(hdulist, extnam, extver, extlev, kind, ttype, row, ndim):
+def _load_tab_bintable(hdulist, extnam, extver, extlev, kind, ttype, row, ndim):  # ruff: ignore[PLR0917]
     arr = hdulist[(extnam, extver)].data[ttype][row - 1]
 
     if arr.ndim != ndim:
@@ -304,6 +309,23 @@ class NoConvergence(Exception):
     iterative solution used by
     the :py:meth:`~astropy.wcs.WCS.all_world2pix`.
 
+    Parameters
+    ----------
+    *args
+        Positional arguments (typically the error message) passed to
+        `Exception`.
+    best_solution : `numpy.ndarray`, optional
+        Best solution achieved by the numerical method.
+    accuracy : `numpy.ndarray`, optional
+        Accuracy of the ``best_solution``.
+    niter : `int`, optional
+        Number of iterations performed by the numerical method.
+    divergent : `numpy.ndarray`, optional
+        Indices of the points for which the solution appears to be divergent.
+    slow_conv : `numpy.ndarray`, optional
+        Indices of the solutions that failed to converge within the
+        maximum number of iterations.
+
     Attributes
     ----------
     best_solution : `numpy.ndarray`
@@ -328,7 +350,6 @@ class NoConvergence(Exception):
         non-converging solutions (i.e., if the required accuracy
         has been achieved for all input data points)
         then ``slow_conv`` will be set to `None`.
-
     """
 
     def __init__(
@@ -349,6 +370,71 @@ class NoConvergence(Exception):
         self.slow_conv = slow_conv
 
 
+def _scale_pixel_axis(wcsprm, index, factor):
+    """
+    Change the linear transformation of ``wcsprm`` in-place so that one unit
+    along pixel axis ``index`` corresponds to ``factor`` of the original units.
+
+    A pixel axis corresponds to a column of the linear transformation matrix,
+    whereas CDELTi scales a row (a world axis), so CDELTi can only be used if
+    PCi_j has no off-diagonal terms in that row and column. With the CROTAi
+    convention, CDELTj multiplies column j so can always be used. As in WCSLIB,
+    PCi_j takes precedence over CDi_j, which takes precedence over CROTAi.
+
+    Parameters
+    ----------
+    wcsprm : `~astropy.wcs.Wcsprm`
+        The WCS parameters to update in place.
+    index : int
+        Index of the pixel axis to scale.
+    factor : float
+        Scale factor for the pixel axis.
+    """
+    if wcsprm.has_pc():
+        pc = wcsprm.pc.copy()
+        off_diagonal = np.delete(pc[index], index), np.delete(pc[:, index], index)
+        if np.any(off_diagonal[0]) or np.any(off_diagonal[1]):
+            pc[:, index] *= factor
+            wcsprm.pc = pc
+            return
+    elif wcsprm.has_cd():
+        cd = wcsprm.cd.copy()
+        cd[:, index] *= factor
+        wcsprm.cd = cd
+        return
+    # We set the whole array rather than a single element, since the array
+    # returned by wcs.cdelt is read-only if the original units are being
+    # preserved.
+    cdelt = wcsprm.cdelt.copy()
+    cdelt[index] *= factor
+    wcsprm.cdelt = cdelt
+
+
+def _scale_sip_coefficients(coeffs, factors, axis):
+    """
+    Return SIP polynomial coefficients for the distortion along ``axis`` after
+    scaling the two pixel axes by ``factors``, so that one new pixel along
+    axis i corresponds to ``factors[i]`` original pixels.
+
+    If a polynomial gives the distortion f(u, v) in original pixels, the
+    distortion in new pixels is f(su * u, sv * v) / s_axis, so the coefficient
+    of u**p v**q is multiplied by su**p * sv**q / s_axis.
+
+    Parameters
+    ----------
+    coeffs : `~numpy.ndarray` or None
+        The SIP polynomial coefficients. If `None`, `None` is returned.
+    factors : tuple of float
+        Scale factors for the two pixel axes.
+    axis : int
+        Index of the axis along which the polynomial gives the distortion.
+    """
+    if coeffs is None:
+        return None
+    p, q = np.indices(coeffs.shape)
+    return coeffs * factors[0] ** p * factors[1] ** q / factors[axis]
+
+
 class FITSFixedWarning(AstropyWarning):
     """
     The warning raised when the contents of the FITS header have been
@@ -356,7 +442,7 @@ class FITSFixedWarning(AstropyWarning):
     """
 
 
-class WCS(FITSWCSAPIMixin, WCSBase):
+class WCS(FITSWCSAPIMixin, _LookupTableMixin, WCSBase):  # numpydoc ignore=PR01
     """WCS objects perform standard WCS transformations, and correct for
     `SIP`_ and `distortion paper`_ table-lookup transformations, based
     on the WCS keywords and supplementary data read from a FITS file.
@@ -380,9 +466,10 @@ class WCS(FITSWCSAPIMixin, WCSBase):
         provided if *header* is also provided.
 
     minerr : float, optional
-        The minimum value a distortion correction must have in order
-        to be applied. If the value of ``CQERRja`` is smaller than
-        *minerr*, the corresponding distortion is not applied.
+        The minimum value a lookup-table distortion correction must have
+        in order to be applied. If the value of ``CPERRja`` (``D2IMERRj``
+        for the detector-to-image correction) is smaller than *minerr*,
+        the corresponding lookup table is not used.
 
     relax : bool or int, optional
         Degree of permissiveness:
@@ -448,6 +535,32 @@ class WCS(FITSWCSAPIMixin, WCSBase):
         in units of arcsec might be converted to deg. If ``preserve_units``
         is set to `True`, the original units will be preserved.
 
+    shared_cpdis : bool or None, optional
+        Whether an alternate WCS (*key* other than ``' '``) that has no
+        prior-distortion keywords of its own (``CPDISja``, ``CPERRja``,
+        ``DPja``) uses the unsuffixed ``CPDISj``, ``CPERRj`` and ``DPj``
+        keywords of the primary WCS. HST ACS and WFC3 files calibrated
+        by STScI store their non-polynomial distortion tables once,
+        shared by all WCSs in the header.
+
+        - `None` (default): share prior distortions only when the file
+          follows the HST/STScI convention for shared distortion tables
+          (see Notes). This preserves compatibility with existing
+          HST/STScI files. Otherwise, each WCS uses only its own
+          prior-distortion keywords (as if ``shared_cpdis`` were `False`).
+
+        - `True`: share the primary WCS's prior distortions whenever the
+          alternate WCS has no prior-distortion keywords of its own.
+
+        - `False`: do not share prior distortions. Each WCS uses only its
+          own prior-distortion keywords, following the draft
+          `distortion paper`_, which has not been adopted as a FITS WCS
+          standard.
+
+        Keywords belonging to *key* itself always take precedence. This
+        parameter does not affect detector-to-image (``D2IMDISj``) or
+        `SIP`_ distortions.
+
     Raises
     ------
     MemoryError
@@ -504,9 +617,29 @@ class WCS(FITSWCSAPIMixin, WCSBase):
        be raised by the constructor, not when subsequently calling a
        transformation method.
 
+    5. HST ACS and WFC3 files calibrated by STScI store the
+       `distortion paper`_ lookup tables of the primary WCS in unsuffixed
+       ``CPDISj``/``DPj`` keywords and share them with every alternate WCS
+       in the same header. With ``shared_cpdis=None``, an
+       alternate WCS uses these tables only if all of the following hold:
+
+       - the primary header of *fobj* has ``TELESCOP = 'HST'`` and
+         ``INSTRUME`` equal to ``'ACS'`` or ``'WFC3'``;
+
+       - the header has no keyed ``CPDISja``, ``CPERRja`` or ``DPja``
+         keywords for any alternate WCS;
+
+       - the prior-distortion keywords exist for axes 1 and 2 only, with
+         ``CPDISj = 'Lookup'``, ``DPj.AXIS.1`` and ``DPj.AXIS.2`` equal to
+         1 and 2 in either order, and ``DPj.EXTVER`` a whole number from
+         1 to 4 that differs between the two axes.
+
+       In all other cases (including when *fobj* is not provided, or when
+       any keyed prior-distortion keyword is present), each WCS uses only
+       its own keywords.
     """
 
-    def __init__(
+    def __init__(  # ruff: ignore[PLR0917]
         self,
         header=None,
         fobj=None,
@@ -520,6 +653,7 @@ class WCS(FITSWCSAPIMixin, WCSBase):
         translate_units="",
         _do_set=True,
         preserve_units=False,
+        shared_cpdis=None,
     ):
         close_fds = []
 
@@ -602,6 +736,16 @@ class WCS(FITSWCSAPIMixin, WCSBase):
             try:
                 tmp_header = fits.Header.fromstring(header_string)
                 self._remove_sip_kw(tmp_header)
+                # WCSLIB does not evaluate lookup-table distortions (this
+                # class does), and it cannot parse a header in which only
+                # the first axis has one, so do not pass them to it.
+                _remove_lookup_keywords(
+                    tmp_header,
+                    dist="CPDIS",
+                    rec_kw="DP",
+                    err_kw="CPERR",
+                    suffix=(key or " ").strip().upper(),
+                )
                 tmp_header_bytes = tmp_header.tostring().rstrip()
                 if isinstance(tmp_header_bytes, str):
                     tmp_header_bytes = tmp_header_bytes.encode("ascii")
@@ -630,8 +774,16 @@ class WCS(FITSWCSAPIMixin, WCSBase):
             header = fits.Header.fromstring(header_string)
 
             det2im = self._read_det2im_kw(header, fobj, err=minerr)
+            inherit_cpdis = _inherit_primary_prior_distortion(
+                header, fobj, key, shared_cpdis
+            )
             cpdis = self._read_distortion_kw(
-                header, fobj, dist="CPDIS", err=minerr, key=key
+                header,
+                fobj=fobj,
+                dist="CPDIS",
+                err=minerr,
+                key=key,
+                inherit_primary=inherit_cpdis,
             )
             self._fix_pre2012_scamp_tpv(header)
 
@@ -946,7 +1098,7 @@ reduce these to 2 dimensions using the naxis kwarg.
 
         undistort : bool, optional
             If `True`, take SIP and distortion lookup table into
-            account
+            account.
 
         axes : (int, int), optional
             If provided, use the given sequence as the shape of the
@@ -1003,343 +1155,6 @@ reduce these to 2 dimensions using the naxis kwarg.
         else:
             return self.wcs_pix2world(corners, 1)
 
-    def _read_det2im_kw(self, header, fobj, err=0.0):
-        """
-        Create a `distortion paper`_ type lookup table for detector to
-        image plane correction.
-        """
-        if fobj is None:
-            return (None, None)
-
-        if not isinstance(fobj, fits.HDUList):
-            return (None, None)
-
-        try:
-            axiscorr = header["AXISCORR"]
-            d2imdis = self._read_d2im_old_format(header, fobj, axiscorr)
-            return d2imdis
-        except KeyError:
-            pass
-
-        dist = "D2IMDIS"
-        d_kw = "D2IM"
-        err_kw = "D2IMERR"
-        tables = {}
-        for i in range(1, self.naxis + 1):
-            d_error = header.get(err_kw + str(i), 0.0)
-            if d_error < err:
-                tables[i] = None
-                continue
-            distortion = dist + str(i)
-            if distortion in header:
-                dis = header[distortion].lower()
-                if dis == "lookup":
-                    del header[distortion]
-                    assert isinstance(fobj, fits.HDUList), (
-                        "An astropy.io.fits.HDUList"
-                        "is required for Lookup table distortion."
-                    )
-                    dp = (d_kw + str(i)).strip()
-                    dp_extver_key = dp + ".EXTVER"
-                    if dp_extver_key in header:
-                        d_extver = header[dp_extver_key]
-                        del header[dp_extver_key]
-                    else:
-                        d_extver = 1
-                    dp_axis_key = dp + f".AXIS.{i:d}"
-                    if i == header[dp_axis_key]:
-                        d_data = fobj["D2IMARR", d_extver].data
-                    else:
-                        d_data = (fobj["D2IMARR", d_extver].data).transpose()
-                    del header[dp_axis_key]
-                    d_header = fobj["D2IMARR", d_extver].header
-                    d_crpix = (d_header.get("CRPIX1", 0.0), d_header.get("CRPIX2", 0.0))
-                    d_crval = (d_header.get("CRVAL1", 0.0), d_header.get("CRVAL2", 0.0))
-                    d_cdelt = (d_header.get("CDELT1", 1.0), d_header.get("CDELT2", 1.0))
-                    d_lookup = DistortionLookupTable(d_data, d_crpix, d_crval, d_cdelt)
-                    tables[i] = d_lookup
-                else:
-                    warnings.warn(
-                        "Polynomial distortion is not implemented.\n",
-                        AstropyUserWarning,
-                    )
-                for key in set(header):
-                    if key.startswith(dp + "."):
-                        del header[key]
-            else:
-                tables[i] = None
-        if not tables:
-            return (None, None)
-        else:
-            return (tables.get(1), tables.get(2))
-
-    def _read_d2im_old_format(self, header, fobj, axiscorr):
-        warnings.warn(
-            "The use of ``AXISCORR`` for D2IM correction has been"
-            " deprecated.`~astropy.wcs` will read in files with ``AXISCORR`` but"
-            " ``to_fits()`` will write out files without it.",
-            AstropyDeprecationWarning,
-        )
-        cpdis = [None, None]
-        crpix = [0.0, 0.0]
-        crval = [0.0, 0.0]
-        cdelt = [1.0, 1.0]
-        try:
-            d2im_data = fobj[("D2IMARR", 1)].data
-        except KeyError:
-            return (None, None)
-        except AttributeError:
-            return (None, None)
-
-        d2im_data = np.array([d2im_data])
-        d2im_hdr = fobj[("D2IMARR", 1)].header
-        naxis = d2im_hdr["NAXIS"]
-
-        for i in range(1, naxis + 1):
-            crpix[i - 1] = d2im_hdr.get("CRPIX" + str(i), 0.0)
-            crval[i - 1] = d2im_hdr.get("CRVAL" + str(i), 0.0)
-            cdelt[i - 1] = d2im_hdr.get("CDELT" + str(i), 1.0)
-
-        cpdis = DistortionLookupTable(d2im_data, crpix, crval, cdelt)
-
-        if axiscorr == 1:
-            return (cpdis, None)
-        elif axiscorr == 2:
-            return (None, cpdis)
-        else:
-            warnings.warn("Expected AXISCORR to be 1 or 2", AstropyUserWarning)
-            return (None, None)
-
-    def _write_det2im(self, hdulist):
-        """
-        Writes a `distortion paper`_ type lookup table to the given
-        `~astropy.io.fits.HDUList`.
-        """
-        if self.det2im1 is None and self.det2im2 is None:
-            return
-        dist = "D2IMDIS"
-        d_kw = "D2IM"
-
-        def write_d2i(num, det2im):
-            if det2im is None:
-                return
-
-            hdulist[0].header[f"{dist}{num:d}"] = (
-                "LOOKUP",
-                "Detector to image correction type",
-            )
-            hdulist[0].header[f"{d_kw}{num:d}.EXTVER"] = (
-                num,
-                "Version number of WCSDVARR extension",
-            )
-            hdulist[0].header[f"{d_kw}{num:d}.NAXES"] = (
-                len(det2im.data.shape),
-                "Number of independent variables in D2IM function",
-            )
-
-            for i in range(det2im.data.ndim):
-                jth = {1: "1st", 2: "2nd", 3: "3rd"}.get(i + 1, f"{i + 1}th")
-                hdulist[0].header[f"{d_kw}{num:d}.AXIS.{i + 1:d}"] = (
-                    i + 1,
-                    f"Axis number of the {jth} variable in a D2IM function",
-                )
-
-            image = fits.ImageHDU(det2im.data, name="D2IMARR")
-            header = image.header
-
-            header["CRPIX1"] = (det2im.crpix[0], "Coordinate system reference pixel")
-            header["CRPIX2"] = (det2im.crpix[1], "Coordinate system reference pixel")
-            header["CRVAL1"] = (
-                det2im.crval[0],
-                "Coordinate system value at reference pixel",
-            )
-            header["CRVAL2"] = (
-                det2im.crval[1],
-                "Coordinate system value at reference pixel",
-            )
-            header["CDELT1"] = (det2im.cdelt[0], "Coordinate increment along axis")
-            header["CDELT2"] = (det2im.cdelt[1], "Coordinate increment along axis")
-            image.ver = int(hdulist[0].header[f"{d_kw}{num:d}.EXTVER"])
-            hdulist.append(image)
-
-        write_d2i(1, self.det2im1)
-        write_d2i(2, self.det2im2)
-
-    def _read_distortion_kw(self, header, fobj, dist="CPDIS", err=0.0, key=" "):
-        """
-        Reads `distortion paper`_ table-lookup keywords and data, and
-        returns a 2-tuple of `~astropy.wcs.DistortionLookupTable`
-        objects.
-        If no `distortion paper`_ keywords are found, ``(None, None)``
-        is returned.
-
-        Parameters
-        ----------
-        header : `~astropy.io.fits.Header` or str or bytes
-            FITS header containing distortion keywords
-        fobj : `~astropy.io.fits.HDUList` or None
-            FITS file object for lookup table data
-        dist : str, optional
-            Distortion type: "CPDIS" for prior or "CQDIS" for sequent.
-            Default is "CPDIS".
-        err : float, optional
-            Minimum error threshold. Distortions with maximum error less
-            than this value will be ignored. Default is 0.0.
-        key : str, optional
-            WCS key character (e.g., ' ', 'A', 'B', etc.). This is used
-            to construct the proper keyword names with the appropriate
-            suffix. Default is ' ' (primary WCS).
-
-        Returns
-        -------
-        tuple
-            A 2-tuple of `~astropy.wcs.DistortionLookupTable` objects
-            for axes 1 and 2, or ``(None, None)`` if no distortion
-            keywords are found.
-        """
-        if isinstance(header, (str, bytes)):
-            return (None, None)
-
-        key = key.strip().upper()
-
-        key_suffix = key
-
-        if dist == "CPDIS":
-            d_kw = "DP"
-            err_kw = "CPERR"
-        else:
-            d_kw = "DQ"
-            err_kw = "CQERR"
-
-        tables = {}
-        for i in range(1, self.naxis + 1):
-            axis_key_suffix = str(i) + key_suffix
-            d_error_key = err_kw + axis_key_suffix
-
-            if d_error_key in header:
-                d_error = header[d_error_key]
-                del header[d_error_key]
-            else:
-                d_error = 0.0
-
-            if d_error < err:
-                tables[i] = None
-                continue
-
-            distortion = dist + axis_key_suffix
-
-            if distortion in header:
-                dis = header[distortion].lower()
-                del header[distortion]
-
-                if dis == "lookup":
-                    if not isinstance(fobj, fits.HDUList):
-                        raise ValueError(
-                            "an astropy.io.fits.HDUList is "
-                            "required for Lookup table distortion."
-                        )
-
-                    dp = d_kw + axis_key_suffix
-
-                    dp_extver_key = dp + ".EXTVER"
-                    if dp_extver_key in header:
-                        d_extver = header[dp_extver_key]
-                        del header[dp_extver_key]
-                    else:
-                        d_extver = 1
-
-                    dp_axis_key = dp + f".AXIS.{i:d}"
-                    if dp_axis_key in header:
-                        axis_val = header[dp_axis_key]
-                        if i == axis_val:
-                            d_data = fobj["WCSDVARR", d_extver].data
-                        else:
-                            d_data = (fobj["WCSDVARR", d_extver].data).transpose()
-                        del header[dp_axis_key]
-                    else:
-                        d_data = fobj["WCSDVARR", d_extver].data
-
-                    d_header = fobj["WCSDVARR", d_extver].header
-                    d_crpix = (d_header.get("CRPIX1", 0.0), d_header.get("CRPIX2", 0.0))
-                    d_crval = (d_header.get("CRVAL1", 0.0), d_header.get("CRVAL2", 0.0))
-                    d_cdelt = (d_header.get("CDELT1", 1.0), d_header.get("CDELT2", 1.0))
-                    d_lookup = DistortionLookupTable(d_data, d_crpix, d_crval, d_cdelt)
-                    tables[i] = d_lookup
-
-                    for key in set(header):
-                        if key.startswith(dp + "."):
-                            del header[key]
-                else:
-                    warnings.warn(
-                        "Polynomial distortion is not implemented.\n",
-                        AstropyUserWarning,
-                    )
-            else:
-                tables[i] = None
-
-        if not tables:
-            return (None, None)
-        else:
-            return (tables.get(1), tables.get(2))
-
-    def _write_distortion_kw(self, hdulist, dist="CPDIS"):
-        """
-        Write out `distortion paper`_ keywords to the given
-        `~astropy.io.fits.HDUList`.
-        """
-        if self.cpdis1 is None and self.cpdis2 is None:
-            return
-
-        if dist == "CPDIS":
-            d_kw = "DP"
-        else:
-            d_kw = "DQ"
-
-        def write_dist(num, cpdis):
-            if cpdis is None:
-                return
-
-            hdulist[0].header[f"{dist}{num:d}"] = (
-                "LOOKUP",
-                "Prior distortion function type",
-            )
-            hdulist[0].header[f"{d_kw}{num:d}.EXTVER"] = (
-                num,
-                "Version number of WCSDVARR extension",
-            )
-            hdulist[0].header[f"{d_kw}{num:d}.NAXES"] = (
-                len(cpdis.data.shape),
-                f"Number of independent variables in {dist} function",
-            )
-
-            for i in range(cpdis.data.ndim):
-                jth = {1: "1st", 2: "2nd", 3: "3rd"}.get(i + 1, f"{i + 1}th")
-                hdulist[0].header[f"{d_kw}{num:d}.AXIS.{i + 1:d}"] = (
-                    i + 1,
-                    f"Axis number of the {jth} variable in a {dist} function",
-                )
-
-            image = fits.ImageHDU(cpdis.data, name="WCSDVARR")
-            header = image.header
-
-            header["CRPIX1"] = (cpdis.crpix[0], "Coordinate system reference pixel")
-            header["CRPIX2"] = (cpdis.crpix[1], "Coordinate system reference pixel")
-            header["CRVAL1"] = (
-                cpdis.crval[0],
-                "Coordinate system value at reference pixel",
-            )
-            header["CRVAL2"] = (
-                cpdis.crval[1],
-                "Coordinate system value at reference pixel",
-            )
-            header["CDELT1"] = (cpdis.cdelt[0], "Coordinate increment along axis")
-            header["CDELT2"] = (cpdis.cdelt[1], "Coordinate increment along axis")
-            image.ver = int(hdulist[0].header[f"{d_kw}{num:d}.EXTVER"])
-            hdulist.append(image)
-
-        write_dist(1, self.cpdis1)
-        write_dist(2, self.cpdis2)
-
     def _fix_pre2012_scamp_tpv(self, header, wcskey=""):
         """
         Replace -TAN with TPV (for pre-2012 SCAMP headers that use -TAN
@@ -1350,6 +1165,15 @@ reduce these to 2 dimensions using the naxis kwarg.
         This is to deal with pre-2012 headers that may contain TPV with a
         CTYPE that ends in '-TAN' (post-2012 they should end in '-TPV' when
         SCAMP has adopted the new TPV convention).
+
+        Parameters
+        ----------
+        header : `~astropy.io.fits.Header` or str or bytes
+            FITS header to update in place. Strings and bytes are left
+            untouched.
+        wcskey : str, optional
+            WCS key character (e.g., ' ', 'A', 'B', etc.) used as the suffix
+            of the keyword names. Default is '' (primary WCS).
         """
         if isinstance(header, (str, bytes)):
             return
@@ -1400,6 +1224,14 @@ reduce these to 2 dimensions using the naxis kwarg.
     def _remove_sip_kw(header, del_order=False):
         """
         Remove SIP information from a header.
+
+        Parameters
+        ----------
+        header : `~astropy.io.fits.Header`
+            FITS header to update in place.
+        del_order : bool, optional
+            If `True`, also remove the ``A_ORDER``, ``B_ORDER``, ``AP_ORDER``
+            and ``BP_ORDER`` keywords. Default is `False`.
         """
         # Never pass SIP coefficients to wcslib
         # CTYPE must be passed with -SIP to wcslib
@@ -1419,6 +1251,16 @@ reduce these to 2 dimensions using the naxis kwarg.
         object.
 
         If no `SIP`_ header keywords are found, ``None`` is returned.
+
+        Parameters
+        ----------
+        header : `~astropy.io.fits.Header` or str or bytes
+            FITS header containing the SIP keywords. The SIP keywords that are
+            read are removed from the header. If a string or bytes is given,
+            ``None`` is returned.
+        wcskey : str, optional
+            WCS key character (e.g., ' ', 'A', 'B', etc.) used as the suffix
+            of the ``CTYPE`` keywords. Default is '' (primary WCS).
         """
         if isinstance(header, (str, bytes)):
             # TODO: Parse SIP from a string without pyfits around
@@ -1639,6 +1481,23 @@ reduce these to 2 dimensions using the naxis kwarg.
         """
         A helper function to support reading either a pair of arrays
         or a single Nx2 array.
+
+        Parameters
+        ----------
+        func : callable
+            The function performing the transformation. It is called with a
+            single ``(N, naxis)`` array and the origin.
+        sky : {'input', 'output'} or None
+            Whether the celestial coordinates are the input or the output of
+            ``func``, which determines where the reordering to
+            ``(ra, dec)`` is applied when ``ra_dec_order`` is `True`.
+        *args
+            Either an ``(N, naxis)`` array followed by the origin, or one
+            array per axis followed by the origin.
+        ra_dec_order : bool, optional
+            If `True`, celestial coordinates are given or returned in
+            ``(ra, dec)`` order regardless of the axis order of the WCS.
+            Default is `False`.
         """
 
         def _return_list_of_arrays(axes, origin):
@@ -1852,7 +1711,7 @@ reduce these to 2 dimensions using the naxis kwarg.
 
         """
 
-    def _all_world2pix(
+    def _all_world2pix(  # ruff: ignore[PLR0917]
         self, world, origin, tolerance, maxiter, adaptive, detect_divergence, quiet
     ):
         # ############################################################
@@ -2863,7 +2722,6 @@ reduce these to 2 dimensions using the naxis kwarg.
         See Also
         --------
         astropy.wcs.utils.proj_plane_pixel_scales
-
         """
         from astropy.wcs.utils import proj_plane_pixel_scales  # Avoid circular import
 
@@ -2903,16 +2761,15 @@ reduce these to 2 dimensions using the naxis kwarg.
             `~astropy.wcs.Wcsprm.cd` matrix of the `~astropy.wcs.WCS.celestial`
             WCS is not a square matrix of second order.
 
+        See Also
+        --------
+        astropy.wcs.utils.proj_plane_pixel_area
+
         Notes
         -----
         Depending on the application, square root of the pixel area can be used to
         represent a single pixel scale of an equivalent square pixel
         whose area is equal to the area of a generally non-square pixel.
-
-        See Also
-        --------
-        astropy.wcs.utils.proj_plane_pixel_area
-
         """
         from astropy.wcs.utils import proj_plane_pixel_area  # Avoid circular import
 
@@ -2945,19 +2802,32 @@ reduce these to 2 dimensions using the naxis kwarg.
         key : str
             The name of a particular WCS transform to use.  This may be
             either ``' '`` or ``'A'``-``'Z'`` and corresponds to the ``"a"``
-            part of the ``CTYPEia`` cards.
+            part of the ``CTYPEia`` cards. It is also used for the
+            `distortion paper`_ lookup-table keywords (``CPDISja``,
+            ``CPERRja``, ``DPja``). Defaults to the key of this WCS.
 
         Returns
         -------
         hdulist : `~astropy.io.fits.HDUList`
+            An HDU list with the WCS header in the primary HDU and any
+            `distortion paper`_ lookup tables as image extensions.
+
+        See Also
+        --------
+        write_lookup_tables : Add the lookup tables to an existing file.
         """
         header = self.to_header(relax=relax, key=key)
 
         hdu = fits.PrimaryHDU(header=header)
         hdulist = fits.HDUList(hdu)
 
+        # The lookup-table keywords carry the same WCS key as the rest of the
+        # header, so that an alternate WCS survives a round trip through
+        # to_fits() and WCS(..., key=key).
+        if key is None:
+            key = self.wcs.alt
         self._write_det2im(hdulist)
-        self._write_distortion_kw(hdulist)
+        self._write_distortion_kw(hdulist, key=key)
 
         return hdulist
 
@@ -3001,6 +2871,7 @@ reduce these to 2 dimensions using the naxis kwarg.
         Returns
         -------
         header : `astropy.io.fits.Header`
+            A header containing the WCS (and, if requested, SIP) keywords.
 
         Notes
         -----
@@ -3016,8 +2887,11 @@ reduce these to 2 dimensions using the naxis kwarg.
              be translated to standard (this is partially dependent on
              whether ``fix`` was applied).
 
-          3. Quantities will be converted to the units used internally,
-             basically SI with the addition of degrees.
+          3. Unless the `WCS` was created with ``preserve_units=True``,
+             quantities will be converted to the units used internally,
+             basically SI with the addition of degrees. If
+             ``preserve_units=True``, quantities are written in the
+             original units given by ``CUNITia``.
 
           4. Floating-point quantities may be given to a different decimal
              precision.
@@ -3033,7 +2907,6 @@ reduce these to 2 dimensions using the naxis kwarg.
              `to_header` tries hard to write meaningful comments.
 
           8. Keyword order may be changed.
-
         """
         # default precision for numerical WCS keywords
         precision = WCSHDO_P14  # Defined by C-ext
@@ -3124,6 +2997,8 @@ reduce these to 2 dimensions using the naxis kwarg.
 
     def _fix_ctype(self, header, add_sip=True, log_message=True):
         """
+        Add or remove the "-SIP" suffix of the ``CTYPE`` keywords in a header.
+
         Parameters
         ----------
         header : `~astropy.io.fits.Header`
@@ -3138,6 +3013,14 @@ reduce these to 2 dimensions using the naxis kwarg.
 
             If the user requested SIP distortion to be written out add "-SIP" to
             CTYPE if it is missing.
+        log_message : bool
+            Whether to log a message explaining the inconsistency when "-SIP"
+            is added to CTYPE.
+
+        Returns
+        -------
+        header : `~astropy.io.fits.Header`
+            The input header, modified in place.
         """
         _add_sip_to_ctype = """
         Inconsistent SIP distortion information is present in the current WCS:
@@ -3176,6 +3059,11 @@ reduce these to 2 dimensions using the naxis kwarg.
         """
         Identical to `to_header`, but returns a string containing the
         header cards.
+
+        Parameters
+        ----------
+        relax : bool or int, optional
+            Degree of permissiveness. See `to_header` for details.
         """
         return str(self.to_header(relax))
 
@@ -3189,7 +3077,7 @@ reduce these to 2 dimensions using the naxis kwarg.
         Parameters
         ----------
         filename : str, optional
-            Output file name - default is ``'footprint.reg'``
+            Output file name - default is ``'footprint.reg'``.
 
         color : str, optional
             Color to use when plotting the line.
@@ -3200,8 +3088,7 @@ reduce these to 2 dimensions using the naxis kwarg.
         coordsys : str, optional
             Coordinate system. If not specified (default), the ``radesys``
             value is used. For all possible values, see
-            http://ds9.si.edu/doc/ref/region.html#RegionFileFormat
-
+            http://ds9.si.edu/doc/ref/region.html#RegionFileFormat.
         """
         comments = (
             "# Region file format: DS9 version 4.0 \n"
@@ -3426,7 +3313,7 @@ reduce these to 2 dimensions using the naxis kwarg.
         ----------
         dropax : int
             The index of the WCS to drop, counting from 0 (i.e., python convention,
-            not FITS convention)
+            not FITS convention).
 
         Returns
         -------
@@ -3447,10 +3334,9 @@ reduce these to 2 dimensions using the naxis kwarg.
 
         Parameters
         ----------
-        ax0 : int
-        ax1 : int
+        ax0, ax1 : int
             The indices of the WCS to be swapped, counting from 0 (i.e., python
-            convention, not FITS convention)
+            convention, not FITS convention).
 
         Returns
         -------
@@ -3482,8 +3368,19 @@ reduce these to 2 dimensions using the naxis kwarg.
         ----------
         view : tuple
             A tuple containing the same number of slices as the WCS system.
-            The ``step`` method, the third argument to a slice, is not
-            presently supported.
+            If the shape of the data is known (for example if ``array_shape``
+            is set), negative values for the ``start`` and ``stop`` attributes
+            of the slices are interpreted relative to the end of the axis, as
+            for Numpy arrays. If the shape is not known, a negative ``start``
+            raises a `ValueError`, since the offset of the sliced WCS relative
+            to the original one cannot be determined. A negative ``stop`` is
+            still allowed in this case, since it only determines the number of
+            pixels along the sliced axis, which is unknown anyway, and does not
+            affect the coordinate transformation.
+            The ``step`` attribute of the slices can be `None` or a positive
+            integer, in which case the pixel grid is downsampled by that
+            factor. Negative steps, which would reverse an axis, are not
+            supported.
         numpy_order : bool, default: True
             Use numpy order, i.e. slice the WCS so that an identical slice
             applied to a numpy array will slice the array and WCS in the same
@@ -3496,16 +3393,19 @@ reduce these to 2 dimensions using the naxis kwarg.
         wcs_new : `~astropy.wcs.WCS`
             A new resampled WCS axis
         """
-        if view is Ellipsis:
-            return self.deepcopy()
-
-        if hasattr(view, "__len__") and len(view) > self.wcs.naxis:
-            raise ValueError("Must have # of slices <= # of WCS axes")
-        elif not hasattr(view, "__len__"):  # view MUST be an iterable
-            view = [view]
-
-        if len(view) < self.wcs.naxis:
-            view = list(view) + [slice(None) for i in range(self.wcs.naxis - len(view))]
+        # If the shape of the data is known, this resolves negative values and
+        # default values in the slices, otherwise it just checks the slices
+        # and fills in any missing dimensions. The shape is stored in FITS
+        # order so needs to be reversed if the view is in Numpy order.
+        shape = [n or None for n in self._naxis]
+        if numpy_order:
+            shape.reverse()
+        try:
+            view = simplify_basic_index(view, shape=shape)
+        except TypeError:
+            # Non-integer slice values are tolerated, in which case the values
+            # cannot be resolved so the shape is treated as unknown.
+            view = simplify_basic_index(view, shape=[None] * self.naxis)
 
         if not numpy_order:
             view = view[::-1]
@@ -3524,11 +3424,17 @@ reduce these to 2 dimensions using the naxis kwarg.
         wcs_new = self.deepcopy()
         if wcs_new.sip is not None:
             sip_crpix = wcs_new.sip.crpix.tolist()
+        sip_steps = [1, 1]
 
         # Group the distortion tables by which axis (x or y) they correspond to
         x_tables = [t for t in (wcs_new.cpdis1, wcs_new.det2im1) if t is not None]
         y_tables = [t for t in (wcs_new.cpdis2, wcs_new.det2im2) if t is not None]
         distortion_tables = [*x_tables, *y_tables]
+
+        if self.pixel_bounds is None:
+            pixel_bounds = None
+        else:
+            pixel_bounds = list(self.pixel_bounds)
 
         for i, iview in enumerate(view):
             if iview.step is not None and iview.step < 0:
@@ -3549,8 +3455,7 @@ reduce these to 2 dimensions using the naxis kwarg.
 
             if iview.start is not None:
                 if iview.step not in (None, 1):
-                    crpix = self.wcs.crpix[wcs_index]
-                    cdelt = self.wcs.cdelt[wcs_index]
+                    crpix = wcs_new.wcs.crpix[wcs_index]
                     # equivalently (keep this comment so you can compare eqns):
                     # wcs_new.wcs.crpix[wcs_index] =
                     # (crpix - iview.start)*iview.step + 0.5 - iview.step/2.
@@ -3575,13 +3480,29 @@ reduce these to 2 dimensions using the naxis kwarg.
                         # If we stride an x axis, for example, x distortions
                         # should be adjusted in magnitude
                         table.data /= iview.step
-                    wcs_new.wcs.cdelt[wcs_index] = cdelt * iview.step
+                    _scale_pixel_axis(wcs_new.wcs, wcs_index, iview.step)
+                    if wcs_index < 2:
+                        sip_steps[wcs_index] = iview.step
                 else:
                     wcs_new.wcs.crpix[wcs_index] -= iview.start
                     if wcs_new.sip is not None:
                         sip_crpix[wcs_index] -= iview.start
                     for table in distortion_tables:
                         table.crval[wcs_index] -= iview.start
+
+            if (
+                pixel_bounds is not None
+                and pixel_bounds[wcs_index] is not None
+                and iview.start is not None
+            ):
+                # The bounds are in pixel coordinates so these need to be
+                # converted to the pixel coordinates of the sliced WCS, taking
+                # into account that pixel centers are at integer values.
+                step = iview.step or 1
+                pixel_bounds[wcs_index] = tuple(
+                    (bound - iview.start + 0.5) / step - 0.5
+                    for bound in pixel_bounds[wcs_index]
+                )
 
             try:
                 # range requires integers but the other attributes can also
@@ -3600,8 +3521,19 @@ reduce these to 2 dimensions using the naxis kwarg.
 
         if wcs_new.sip is not None:
             wcs_new.sip = Sip(
-                self.sip.a, self.sip.b, self.sip.ap, self.sip.bp, sip_crpix
+                *(
+                    _scale_sip_coefficients(coeffs, sip_steps, axis)
+                    for coeffs, axis in (
+                        (self.sip.a, 0),
+                        (self.sip.b, 1),
+                        (self.sip.ap, 0),
+                        (self.sip.bp, 1),
+                    )
+                ),
+                sip_crpix,
             )
+
+        wcs_new.pixel_bounds = pixel_bounds
 
         return wcs_new
 
@@ -3752,8 +3684,8 @@ reduce these to 2 dimensions using the naxis kwarg.
         ----------
         coord : `~astropy.coordinates.SkyCoord`
             The coordinate to check if it is within the wcs coordinate.
-        **kwargs :
-           Additional arguments to pass to `~astropy.coordinates.SkyCoord.to_pixel`
+        **kwargs
+           Additional arguments to pass to `~astropy.coordinates.SkyCoord.to_pixel`.
 
         Returns
         -------
@@ -3766,6 +3698,17 @@ reduce these to 2 dimensions using the naxis kwarg.
 def __WCS_unpickle__(cls, dct, fits_data):
     """
     Unpickles a WCS object from a serialized FITS string.
+
+    Parameters
+    ----------
+    cls : type
+        The `WCS` class (or subclass) to instantiate.
+    dct : dict
+        The ``__dict__`` of the pickled object, which also stores the
+        alternate WCS key and the arguments needed to re-initialize it.
+    fits_data : bytes
+        The WCS (and any distortion lookup tables) serialized as an
+        in-memory FITS file by ``WCS.__reduce__``.
     """
     self = cls.__new__(cls)
 
@@ -3789,7 +3732,7 @@ def __WCS_unpickle__(cls, dct, fits_data):
     return self
 
 
-def find_all_wcs(
+def find_all_wcs(  # numpydoc ignore=PR01
     header, relax=True, keysel=None, fix=True, translate_units="", _do_set=True
 ):
     """
@@ -3797,7 +3740,8 @@ def find_all_wcs(
 
     Parameters
     ----------
-    header : str or `~astropy.io.fits.Header` object.
+    header : str or `~astropy.io.fits.Header` object
+        The header to search for WCS transformations.
 
     relax : bool or int, optional
         Degree of permissiveness:
@@ -3846,6 +3790,7 @@ def find_all_wcs(
     Returns
     -------
     wcses : list of `WCS`
+        One `WCS` object for each WCS transformation found in the header.
     """
     if isinstance(header, (str, bytes)):
         header_string = header
@@ -3895,7 +3840,6 @@ def validate(source):
         an entry for each WCS found in that header.  The special
         subclass of list will pretty-print the results as a table when
         printed.
-
     """
 
     class _WcsValidateWcsResult(list):

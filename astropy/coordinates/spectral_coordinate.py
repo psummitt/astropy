@@ -5,13 +5,13 @@ import numpy as np
 
 import astropy.units as u
 from astropy.constants import c
-from astropy.coordinates import (
-    ICRS,
+from astropy.coordinates.baseframe import BaseCoordinateFrame, frame_transform_graph
+from astropy.coordinates.builtin_frames import ICRS
+from astropy.coordinates.representation import (
     CartesianDifferential,
     CartesianRepresentation,
-    SkyCoord,
 )
-from astropy.coordinates.baseframe import BaseCoordinateFrame, frame_transform_graph
+from astropy.coordinates.sky_coordinate import SkyCoord
 from astropy.coordinates.spectral_quantity import SpectralQuantity
 from astropy.utils.exceptions import AstropyUserWarning
 
@@ -174,7 +174,7 @@ class SpectralCoord(SpectralQuantity):
     """
 
     @u.quantity_input(radial_velocity=u.km / u.s)
-    def __new__(
+    def __new__(  # ruff: ignore[PLR0917]
         cls,
         value,
         unit=None,
@@ -296,7 +296,7 @@ class SpectralCoord(SpectralQuantity):
 
         return coord
 
-    def replicate(
+    def replicate(  # ruff: ignore[PLR0917]
         self,
         value=None,
         unit=None,

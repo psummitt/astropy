@@ -8,17 +8,60 @@ import numpy as np
 
 from astropy.io.fits.header import Header
 from astropy.io.fits.util import (
-    _is_dask_array,
     _is_int,
     _is_pseudo_integer,
     _pseudo_zero,
 )
 from astropy.io.fits.verify import VerifyWarning
 from astropy.utils import lazyproperty
+from astropy.utils.compat.dask import _is_dask_array
 
 from .base import BITPIX2DTYPE, DELAYED, DTYPE2BITPIX, ExtensionHDU, _ValidHDU
 
 __all__ = ["ImageHDU", "PrimaryHDU", "Section"]
+
+
+class _MemmapRegion:
+    """
+    Target for `dask.array.store` that writes to part of a file.
+
+    The file is only memory-mapped when the first chunk is stored, and the
+    memory map is not included when the target is pickled, so that the target
+    can be used by schedulers that run tasks in other processes. Each process
+    then maps the file itself.
+    """
+
+    def __init__(self, filename, offset, shape, dtype):
+        self.filename = filename
+        self.offset = offset
+        self.shape = shape
+        self.dtype = dtype
+        self.length = offset + np.dtype(dtype).itemsize * int(np.prod(shape))
+        self._mmap = None
+        self._array = None
+
+    def __getstate__(self):
+        return {**self.__dict__, "_mmap": None, "_array": None}
+
+    def __setitem__(self, key, value):
+        if self._array is None:
+            with open(self.filename, mode="rb+") as fp:
+                self._mmap = mmap.mmap(
+                    fp.fileno(), length=self.length, access=mmap.ACCESS_WRITE
+                )
+            self._array = np.ndarray(
+                shape=self.shape,
+                dtype=self.dtype,
+                offset=self.offset,
+                buffer=self._mmap,
+            )
+        self._array[key] = value
+
+    def close(self):
+        if self._mmap is not None:
+            self._array = None
+            self._mmap.close()
+            self._mmap = None
 
 
 class _ImageBaseHDU(_ValidHDU):
@@ -700,36 +743,27 @@ class _ImageBaseHDU(_ValidHDU):
         fileobj.write(b"\0")
         fileobj.flush()
 
-        if fileobj.fileobj_mode not in ("rb+", "wb+", "ab+"):
-            # Use another file handle if the current one is not in
-            # read/write mode
-            fp = open(fileobj.name, mode="rb+")
-            should_close = True
-        else:
-            fp = fileobj._file
-            should_close = False
+        # The target opens the file by name in each process that stores chunks,
+        # so that it also works with schedulers that run tasks in other
+        # processes. A memory-mapped array opened here would be copied to each
+        # process, so the data would never reach the file.
+        target = _MemmapRegion(
+            fileobj.name, initial_position, output.shape, output.dtype
+        )
+        # The lock needs to be appropriate for the scheduler being used. Recent
+        # versions of dask do this for lock=True, but older ones always use a
+        # threading lock, which can't be sent to other processes.
+        from dask.utils import get_scheduler_lock
 
         try:
-            outmmap = mmap.mmap(
-                fp.fileno(), length=initial_position + n_bytes, access=mmap.ACCESS_WRITE
+            output.store(
+                target, lock=get_scheduler_lock(collection=output), compute=True
             )
-
-            outarr = np.ndarray(
-                shape=output.shape,
-                dtype=output.dtype,
-                offset=initial_position,
-                buffer=outmmap,
-            )
-
-            output.store(outarr, lock=True, compute=True)
         finally:
-            if should_close:
-                fp.close()
-            outmmap.close()
+            target.close()
 
-        # On Windows closing the memmap causes the file pointer to return to 0, so
-        # we need to go back to the end of the data (since padding may be written
-        # after)
+        # Make sure the file pointer is at the end of the data, since padding may
+        # be written after
         fileobj.seek(initial_position + n_bytes)
 
         return n_bytes
@@ -765,29 +799,6 @@ class _ImageBaseHDU(_ValidHDU):
         elif bitpix > 0:  # scale integers to Float32
             return np.dtype("float32")
 
-    def _convert_pseudo_integer(self, data):
-        """
-        Handle "pseudo-unsigned" integers, if the user requested it.  Returns
-        the converted data array if so; otherwise returns None.
-
-        In this case case, we don't need to handle BLANK to convert it to NAN,
-        since we can't do NaNs with integers, anyway, i.e. the user is
-        responsible for managing blanks.
-        """
-        dtype = self._dtype_for_bitpix()
-        # bool(dtype) is always False--have to explicitly compare to None; this
-        # caused a fair amount of hair loss
-        if dtype is not None and dtype.kind == "u":
-            # Convert the input raw data into an unsigned integer array and
-            # then scale the data adjusting for the value of BZERO.  Note that
-            # we subtract the value of BZERO instead of adding because of the
-            # way numpy converts the raw signed array into an unsigned array.
-            bits = dtype.itemsize * 8
-            data = np.array(data, dtype=dtype)
-            data -= np.uint64(1 << (bits - 1))
-
-            return data
-
     def _get_scaled_image_data(self, offset, shape):
         """
         Internal function for reading image data from a file and apply scale
@@ -818,50 +829,70 @@ class _ImageBaseHDU(_ValidHDU):
         except AttributeError:  # strict_memmap not set
             pass
 
-        data = None
-        if not (self._orig_bzero == 0 and self._orig_bscale == 1):
-            data = self._convert_pseudo_integer(raw_data)
+        # In these cases, we end up with floating-point arrays and have to
+        # apply bscale and bzero. We may have to handle BLANK and convert
+        # to NaN in the resulting floating-point arrays.
+        # The BLANK keyword should only be applied for integer data (this
+        # is checked in __init__ but it can't hurt to double check here)
+        blanks = None
 
-        if data is None:
-            # In these cases, we end up with floating-point arrays and have to
-            # apply bscale and bzero. We may have to handle BLANK and convert
-            # to NaN in the resulting floating-point arrays.
-            # The BLANK keyword should only be applied for integer data (this
-            # is checked in __init__ but it can't hurt to double check here)
-            blanks = None
+        if self._blank is not None and self._bitpix > 0:
+            blanks = raw_data.flat == self._blank
+            # The size of blanks in bytes is the number of elements in
+            # raw_data.flat.  However, if we use np.where instead we will
+            # only use 8 bytes for each index where the condition is true.
+            # So if the number of blank items is fewer than
+            # len(raw_data.flat) / 8, using np.where will use less memory
+            if blanks.sum() < len(blanks) / 8:
+                blanks = np.where(blanks)
 
-            if self._blank is not None and self._bitpix > 0:
-                blanks = raw_data.flat == self._blank
-                # The size of blanks in bytes is the number of elements in
-                # raw_data.flat.  However, if we use np.where instead we will
-                # only use 8 bytes for each index where the condition is true.
-                # So if the number of blank items is fewer than
-                # len(raw_data.flat) / 8, using np.where will use less memory
-                if blanks.sum() < len(blanks) / 8:
-                    blanks = np.where(blanks)
+        new_dtype = self._dtype_for_bitpix()
+        is_uint = False
 
-            new_dtype = self._dtype_for_bitpix()
-            if new_dtype is not None:
-                data = np.array(raw_data, dtype=new_dtype)
-            else:  # floating point cases
-                if self._file is not None and self._file.memmap:
-                    data = raw_data.copy()
-                elif not raw_data.flags.writeable:
-                    # create a writeable copy if needed
-                    data = raw_data.copy()
-                # if not memmap, use the space already in memory
-                else:
-                    data = raw_data
+        if new_dtype is not None:
+            data = np.array(raw_data, dtype=new_dtype)
+            if new_dtype.kind == "u":
+                # Handle "pseudo-unsigned" integers.
+                # Convert the input raw data into an unsigned integer array
+                # and then scale the data adjusting for the value of BZERO.
+                # Note that we subtract the value of BZERO instead of adding
+                # because of the way numpy converts the raw signed array into
+                # an unsigned array.
+                is_uint = True
+                bits = new_dtype.itemsize * 8
+                data -= np.uint64(1 << (bits - 1))
 
-            del raw_data
+                if self._blank is not None:
+                    # For BLANK we need to convert to output array to float,
+                    # using the same logic as _dtype_for_bitpix for the
+                    # integer case. Since there are two conversions here
+                    # (-> uint -> float) we cannot rely on _dtype_for_bitpix
+                    # for the second one. This could be improved.
+                    new_dtype = np.dtype(
+                        "float64" if self._orig_bitpix > 16 else "float32"
+                    )
+                    data = np.array(data, dtype=new_dtype)
 
+        else:  # floating point cases
+            if self._file is not None and self._file.memmap:
+                data = raw_data.copy()
+            elif not raw_data.flags.writeable:
+                # create a writeable copy if needed
+                data = raw_data.copy()
+            # if not memmap, use the space already in memory
+            else:
+                data = raw_data
+
+        del raw_data
+
+        if not is_uint:
             if self._orig_bscale != 1:
                 np.multiply(data, self._orig_bscale, data)
             if self._orig_bzero != 0:
                 data += self._orig_bzero
 
-            if self._blank:
-                data.flat[blanks] = np.nan
+        if self._blank is not None:
+            data.flat[blanks] = np.nan
 
         return data
 
@@ -1106,8 +1137,9 @@ class PrimaryHDU(_ImageBaseHDU):
 
         ignore_blank : bool, optional
             If `True`, the BLANK header keyword will be ignored if present.
-            Otherwise, pixels equal to this value will be replaced with
-            NaNs. (default: False)
+            Otherwise, integer data will be converted to float and pixels
+            originally equal to this value will be replaced with NaNs.
+            (default: False)
 
         uint : bool, optional
             Interpret signed integer data where ``BZERO`` is the
@@ -1192,6 +1224,7 @@ class ImageHDU(_ImageBaseHDU, ExtensionHDU):
         name=None,
         do_not_scale_image_data=False,
         uint=True,
+        ignore_blank=False,
         scale_back=None,
         ver=None,
     ):
@@ -1214,6 +1247,12 @@ class ImageHDU(_ImageBaseHDU, ExtensionHDU):
         do_not_scale_image_data : bool, optional
             If `True`, image data is not scaled using BSCALE/BZERO values
             when read. (default: False)
+
+        ignore_blank : bool, optional
+            If `True`, the BLANK header keyword will be ignored if present.
+            Otherwise, integer data will be converted to float and pixels
+            originally equal to this value will be replaced with NaNs.
+            (default: False)
 
         uint : bool, optional
             Interpret signed integer data where ``BZERO`` is the
@@ -1246,6 +1285,7 @@ class ImageHDU(_ImageBaseHDU, ExtensionHDU):
             name=name,
             do_not_scale_image_data=do_not_scale_image_data,
             uint=uint,
+            ignore_blank=ignore_blank,
             scale_back=scale_back,
             ver=ver,
         )

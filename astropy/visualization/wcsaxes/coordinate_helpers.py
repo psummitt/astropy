@@ -80,7 +80,7 @@ class CoordinateHelper:
         The axis label to show by default if none is set later.
     """
 
-    def __init__(
+    def __init__(  # ruff: ignore[PLR0917]
         self,
         parent_axes=None,
         parent_map=None,
@@ -373,6 +373,12 @@ class CoordinateHelper:
         if "color" in kwargs:
             kwargs["edgecolor"] = kwargs.pop("color")
 
+        # Treat `visible` as an alias for draw_grid (matching
+        # `matplotlib.axes.Axes.grid`) rather than letting it be silently
+        # overridden by draw_grid below.
+        if "visible" in kwargs:
+            draw_grid = kwargs.pop("visible")
+
         self._grid_lines_kwargs.update(kwargs)
 
         if draw_grid is None:
@@ -533,7 +539,7 @@ class CoordinateHelper:
         """
         return self._formatter_locator.format_unit
 
-    def set_ticks(
+    def set_ticks(  # ruff: ignore[PLR0917]
         self,
         values=None,
         spacing=None,
@@ -1138,7 +1144,7 @@ class CoordinateHelper:
         for kwargs, txt in zip(self._lblinfo, text):
             self._ticklabels.add(text=txt, **kwargs)
 
-    def _compute_ticks(
+    def _compute_ticks(  # ruff: ignore[PLR0917]
         self, tick_world_coordinates, spine, axis, w1, w2, tick_angle, ticks="major"
     ):
         if self.coord_type == "longitude":
@@ -1486,8 +1492,14 @@ class CoordinateHelper:
 
         tick_world_coordinates, spacing = self.locator(*coord_range[self.coord_index])
 
-        # tick_world_coordinates is a Quantities array and we only needs its values
-        tick_world_coordinates_values = tick_world_coordinates.value
+        # Angles are contoured in degrees, which the longitude wrapping assumes
+        if self._coord_scale_to_deg is not None:
+            field = field * self._coord_scale_to_deg
+            tick_world_coordinates_values = tick_world_coordinates.to_value(u.deg)
+        else:
+            tick_world_coordinates_values = tick_world_coordinates.to_value(
+                self.coord_unit
+            )
 
         if self.coord_type == "longitude" and len(tick_world_coordinates_values) > 0:
             if len(tick_world_coordinates_values) > 1:

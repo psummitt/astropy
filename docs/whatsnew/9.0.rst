@@ -1,0 +1,53 @@
+.. _whatsnew-9.0:
+
+**************************
+What's New in Astropy 9.0?
+**************************
+
+Overview
+========
+
+Astropy 9.0 is a release that adds significant new functionality since
+the 8.01 release.
+
+In particular, this release includes:
+
+* :ref:`whatsnew-9.0-scipy-special-quantity`
+*
+*
+
+In addition to these major changes, Astropy v9.0 includes a large number of
+smaller improvements and bug fixes, which are described in the :ref:`changelog`.
+By the numbers:
+
+.. release-summary-start
+
+* X issues have been closed since v8.1
+* X pull requests have been merged since v8.1
+* X distinct people have contributed code
+
+.. release-summary-end
+
+.. _whatsnew-9.0-scipy-special-quantity:
+
+``scipy.special`` support for `~astropy.units.Quantity`
+=======================================================
+
+Most ufuncs from ``scipy.special`` can now be used directly with
+:class:`~astropy.units.Quantity`. Functions are classified by their physical
+semantics: angle-accepting functions (such as ``cosdg``, ``cosm1`` and
+``ellipkinc``) correctly handle angle quantities, arithmetic-like functions
+(such as ``agm``) preserve units, and the majority enforce dimensionless
+inputs and outputs.
+
+Full change log
+===============
+
+To see a detailed list of all changes in version v9.0, including changes in
+API, please see the :ref:`changelog`.
+
+Contributors to the 9.0 release
+===============================
+
+.. release-contributors-start
+.. release-contributors-end

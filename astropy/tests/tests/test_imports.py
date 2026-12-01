@@ -10,12 +10,14 @@ from types import ModuleType
 import pytest
 
 import astropy
+from astropy.tests.helper import require_subprocess
 
 
 @pytest.mark.parametrize(
     "subpkg",
     [subpkg.name for subpkg in pkgutil.walk_packages(astropy.__path__) if subpkg.ispkg],
 )
+@require_subprocess
 def test_imports(subpkg):
     """
     This just imports all top-level sub-packages in astropy, making sure they don't have any
@@ -34,6 +36,7 @@ def test_toplevel_namespace():
     assert "sys" not in d
 
 
+@require_subprocess
 def test_toplevel_lazy_imports():
     # Check that subpackages are loaded on demand.
     cmd = dedent("""

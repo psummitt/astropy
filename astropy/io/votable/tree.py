@@ -3,6 +3,7 @@
 
 # STDLIB
 import base64
+import binascii
 import codecs
 import gzip
 import io
@@ -82,6 +83,7 @@ from .exceptions import (
     W54,
     W56,
     W57,
+    W59,
     vo_raise,
     vo_reraise,
     vo_warn,
@@ -125,17 +127,84 @@ RESIZE_AMOUNT = 1.5
 # FACTORY FUNCTIONS
 
 
-def _resize(masked, new_size):
+class _MaskedArrayBuilder:
     """
-    Masked arrays can not be resized inplace, and `np.resize` and
-    `ma.resize` are both incompatible with structured arrays.
-    Therefore, we do all this.
-    """
-    new_array = ma.zeros((new_size,), dtype=masked.dtype)
-    length = min(len(masked), new_size)
-    new_array[:length] = masked[:length]
+    Zeroed data and mask arrays for a table being read and grown in place.
 
-    return new_array
+    Masked arrays can not be resized in place, but these plain arrays own
+    their memory, so ``ndarray.resize`` can grow and trim them without
+    holding a second copy of the table.  Call `to_masked` once they are
+    filled.
+
+    `resize` can move the arrays to new memory, so they never leave this
+    class until `to_masked`, and nothing here keeps a view of them.
+    """
+
+    def __init__(self, dtype, nrows):
+        self._values = np.zeros(nrows, dtype=dtype)
+        self._mask = np.zeros(nrows, dtype=ma.make_mask_descr(dtype))
+
+    def __len__(self):
+        return len(self._values)
+
+    def set_row(self, index, values, mask):
+        """
+        Set one row.
+
+        Parameters
+        ----------
+        index : int
+            The row to set.
+        values : tuple
+            One value per field of the dtype, in field order, as returned
+            by the column converters
+        mask : tuple
+            One mask flag per field, in the same order
+        """
+        self._values[index] = values
+        self._mask[index] = mask
+
+    def set_rows(self, start, values, masks):
+        """
+        Set consecutive rows, starting at row *start*.
+
+        Parameters
+        ----------
+        start : int
+            The first row to set.
+        values : list of tuple
+            One tuple per row, each as the *values* of `set_row`.
+        masks : list of tuple
+            One tuple per row, each as the *mask* of `set_row`, and as
+            many as there are in *values*.
+        """
+        stop = start + len(values)
+        self._values[start:stop] = values
+        self._mask[start:stop] = masks
+
+    def resize(self, nrows):
+        """Grow or trim both arrays to *nrows* rows, keeping their contents."""
+        # refcheck=False: from Python 3.14, numpy's reference count check
+        # rejects a count of 2, which the attribute and this call already
+        # make.  It is safe because no views of these arrays exist.
+        # Resizing while a view exists would leave the view pointing at
+        # freed memory.
+        self._values.resize(nrows, refcheck=False)
+        self._mask.resize(nrows, refcheck=False)
+
+    def to_masked(self):
+        """
+        Wrap the arrays in a masked array without copying them.
+
+        The builder can not be used afterwards, since resizing would free
+        the memory the masked array uses.
+        """
+        values, mask = self._values, self._mask
+        del self._values, self._mask
+        # keep_mask=False: for a structured dtype, MaskedArray starts from
+        # its own all-False mask and, with keep_mask=True, ORs this one into
+        # it, which allocates a second full-size mask.  Unneeded here.
+        return ma.MaskedArray(values, mask=mask, copy=False, keep_mask=False)
 
 
 def _lookup_by_attr_factory(attr, unique, iterator, element_name, doc):
@@ -214,7 +283,7 @@ def _lookup_by_id_or_name_factory(iterator, element_name, doc):
 
     def lookup_by_id_or_name(self, ref, before=None):
         """
-        Given an key *ref*, finds the first element in the iterator
+        Given a key *ref*, finds the first element in the iterator
         with the attribute ID == *ref* or name == *ref*.  If *before*
         is provided, will stop searching at the object *before*.  This
         is important, since "forward references" are not allowed in
@@ -660,7 +729,7 @@ class Link(SimpleElement, _IDProperty):
     ]
     _element_name = "LINK"
 
-    def __init__(
+    def __init__(  # ruff: ignore[PLR0917]
         self,
         ID=None,
         title=None,
@@ -782,7 +851,7 @@ class Info(SimpleElementWithContent, _IDProperty, _XtypeProperty, _UtypeProperty
     _attr_list_12 = _attr_list_11 + ["xtype", "ref", "unit", "ucd", "utype"]
     _utype_in_v1_2 = True
 
-    def __init__(
+    def __init__(  # ruff: ignore[PLR0917]
         self,
         ID=None,
         name=None,
@@ -953,7 +1022,7 @@ class Values(Element, _IDProperty):
     name, documented below.
     """
 
-    def __init__(
+    def __init__(  # ruff: ignore[PLR0917]
         self,
         votable,
         field,
@@ -1331,7 +1400,7 @@ class Field(
     _attr_list_12 = _attr_list_11 + ["xtype"]
     _element_name = "FIELD"
 
-    def __init__(
+    def __init__(  # ruff: ignore[PLR0917]
         self,
         votable,
         ID=None,
@@ -1432,7 +1501,11 @@ class Field(
         self.values = Values(self._votable, self)
         self.xtype = xtype
 
-        self._setup(config, pos)
+        self._setup(self._config, pos)
+
+        # Not in the converter, which is rebuilt on every write.
+        if datatype == "unicodeChar" and self._config.get("version_1_6_or_later"):
+            vo_warn(W59, (self.name,), self._config, pos)
 
         warn_unknown_attrs(self._element_name, extra.keys(), config, pos)
 
@@ -1739,14 +1812,12 @@ class Field(
             and self.converter.output_format != "{!s:>}"
         ):
             column.format = self.converter.output_format
-        elif isinstance(self.converter, converters.Char):
+        elif self.datatype == "char":
             column.info.meta["_votable_string_dtype"] = "char"
-            if self.arraysize is not None and self.arraysize.endswith("*"):
-                column.info.meta["_votable_arraysize"] = self.arraysize
-        elif isinstance(self.converter, converters.UnicodeChar):
+            column.info.meta["_votable_arraysize"] = self.arraysize
+        elif self.datatype == "unicodeChar":
             column.info.meta["_votable_string_dtype"] = "unicodeChar"
-            if self.arraysize is not None and self.arraysize.endswith("*"):
-                column.info.meta["_votable_arraysize"] = self.arraysize
+            column.info.meta["_votable_arraysize"] = self.arraysize
 
     @classmethod
     def from_table_column(cls, votable, column):
@@ -1765,7 +1836,10 @@ class Field(
         if column.info.unit is not None:
             kwargs["unit"] = column.info.unit
         kwargs["name"] = column.info.name
-        result = converters.table_column_to_votable_datatype(column)
+
+        result = converters.table_column_to_votable_datatype(
+            column, version=votable.version
+        )
         kwargs.update(result)
 
         field = cls(votable, **kwargs)
@@ -1793,7 +1867,7 @@ class Param(Field):
     _attr_list_12 = Field._attr_list_12 + ["value"]
     _element_name = "PARAM"
 
-    def __init__(
+    def __init__(  # ruff: ignore[PLR0917]
         self,
         votable,
         ID=None,
@@ -1874,7 +1948,7 @@ class CooSys(SimpleElement):
     _element_name = "COOSYS"
     _reference_frames = None
 
-    def __init__(
+    def __init__(  # ruff: ignore[PLR0917]
         self,
         ID=None,
         equinox=None,
@@ -2064,7 +2138,7 @@ class TimeSys(SimpleElement):
     _attr_list = ["ID", "timeorigin", "timescale", "refposition"]
     _element_name = "TIMESYS"
 
-    def __init__(
+    def __init__(  # ruff: ignore[PLR0917]
         self,
         ID=None,
         timeorigin=None,
@@ -2198,7 +2272,7 @@ class FieldRef(SimpleElement, _UtypeProperty, _UcdProperty):
     _utype_in_v1_2 = True
     _ucd_in_v1_2 = True
 
-    def __init__(
+    def __init__(  # ruff: ignore[PLR0917]
         self, table, ref, ucd=None, utype=None, config=None, pos=None, **extra
     ):
         """
@@ -2271,7 +2345,7 @@ class ParamRef(SimpleElement, _UtypeProperty, _UcdProperty):
     _utype_in_v1_2 = True
     _ucd_in_v1_2 = True
 
-    def __init__(self, table, ref, ucd=None, utype=None, config=None, pos=None):
+    def __init__(self, table, ref, ucd=None, utype=None, config=None, pos=None):  # ruff: ignore[PLR0917]
         if config is None:
             config = {}
 
@@ -2338,7 +2412,7 @@ class Group(
     name, documented below.
     """
 
-    def __init__(
+    def __init__(  # ruff: ignore[PLR0917]
         self,
         table,
         ID=None,
@@ -2499,7 +2573,7 @@ class TableElement(
     name, documented below.
     """
 
-    def __init__(
+    def __init__(  # ruff: ignore[PLR0917]
         self,
         votable,
         ID=None,
@@ -2898,7 +2972,7 @@ class TableElement(
                 columns = [columns]
             columns = np.asarray(columns)
             if issubclass(columns.dtype.type, np.integer):
-                if np.any(columns < 0) or np.any(columns > len(fields)):
+                if np.any(columns < 0) or np.any(columns >= len(fields)):
                     raise ValueError("Some specified column numbers out of range")
                 colnumbers = columns
             elif issubclass(columns.dtype.type, np.character):
@@ -2915,6 +2989,9 @@ class TableElement(
                     ) from None
             else:
                 raise TypeError("Invalid columns list")
+            # The array holds each selected column once, in file order, so
+            # they must be read in that order whatever order they were asked for
+            colnumbers = sorted(set(colnumbers))
 
         self.create_arrays(nrows=self._nrows, config=config, colnumbers=colnumbers)
 
@@ -2984,9 +3061,7 @@ class TableElement(
         # allocation is by factors of 1.5.
         invalid = config.get("invalid", "exception")
 
-        # Need to have only one reference so that we can resize the
-        # array
-        array = self.array
+        builder = _MaskedArrayBuilder(self.array.dtype, len(self.array))
         del self.array
 
         fields = self.all_fields
@@ -2994,7 +3069,7 @@ class TableElement(
         binparsers = [field.converter.binparse for field in fields]
 
         numrows = 0
-        alloc_rows = len(array)
+        alloc_rows = len(builder)
         colnumbers_bits = [i in colnumbers for i in range(len(fields))]
         row_default = [field.converter.default for field in self.fields]
         mask_default = [True] * len(self.fields)
@@ -3056,7 +3131,7 @@ class TableElement(
                                 else:
                                     row[j] = value
                                     row_mask[j] = mask_value
-                                    j += 1
+                                j += 1
                         elif tag == "TR":
                             break
                         else:
@@ -3072,10 +3147,9 @@ class TableElement(
                 if len(array_chunk) == chunk_size:
                     while numrows + chunk_size > alloc_rows:
                         alloc_rows = self._resize_strategy(alloc_rows)
-                    if alloc_rows != len(array):
-                        array = _resize(array, alloc_rows)
-                    array[numrows : numrows + chunk_size] = array_chunk
-                    array.mask[numrows : numrows + chunk_size] = mask_chunk
+                    if alloc_rows != len(builder):
+                        builder.resize(alloc_rows)
+                    builder.set_rows(numrows, array_chunk, mask_chunk)
                     numrows += chunk_size
                     array_chunk = []
                     mask_chunk = []
@@ -3087,17 +3161,15 @@ class TableElement(
         # put the last chunk values in there.
         alloc_rows = numrows + len(array_chunk)
 
-        array = _resize(array, alloc_rows)
-        array[numrows:] = array_chunk
-        if alloc_rows != 0:
-            array.mask[numrows:] = mask_chunk
+        builder.resize(alloc_rows)
+        builder.set_rows(numrows, array_chunk, mask_chunk)
         numrows += len(array_chunk)
 
         if self.nrows is not None and self.nrows >= 0 and self.nrows != numrows:
             warn_or_raise(W18, W18, (self.nrows, numrows), config, pos)
         self._nrows = numrows
 
-        return array
+        return builder.to_masked()
 
     def _get_binary_data_stream(self, iterator, config):
         have_local_stream = False
@@ -3126,7 +3198,9 @@ class TableElement(
                     break
 
         if have_local_stream:
-            buffer = base64.b64decode(buffer.encode("ascii"))
+            # binascii reads the ASCII str in place without copying it, which
+            # keeps memory usage down for large files.
+            buffer = binascii.a2b_base64(buffer)
             string_io = io.BytesIO(buffer)
             string_io.seek(0)
             read = string_io.read
@@ -3165,21 +3239,19 @@ class TableElement(
     def _parse_binary(self, mode, iterator, colnumbers, config, pos):
         careful_read = self._get_binary_data_stream(iterator, config)
 
-        # Need to have only one reference so that we can resize the
-        # array
-        array = self.array
+        builder = _MaskedArrayBuilder(self.array.dtype, len(self.array))
         del self.array
 
         fields = self.all_fields
         binparsers = [field.converter.binparse for field in fields]
 
         numrows = 0
-        alloc_rows = len(array)
+        alloc_rows = len(builder)
         while True:
             # Resize result arrays if necessary
             if numrows >= alloc_rows:
                 alloc_rows = self._resize_strategy(alloc_rows)
-                array = _resize(array, alloc_rows)
+                builder.resize(alloc_rows)
 
             row_data = []
             row_mask_data = []
@@ -3224,11 +3296,11 @@ class TableElement(
                 row[j] = row_data[i]
                 row_mask[j] = row_mask_data[i]
 
-            array[numrows] = tuple(row)
-            array.mask[numrows] = tuple(row_mask)
+            builder.set_row(numrows, tuple(row), tuple(row_mask))
             numrows += 1
 
-        return _resize(array, numrows)
+        builder.resize(numrows)
+        return builder.to_masked()
 
     def _parse_fits(self, iterator, extnum, config):
         for start, tag, data, pos in iterator:
@@ -3362,9 +3434,13 @@ class TableElement(
             if self.description is not None:
                 w.element("DESCRIPTION", self.description, wrap=True)
 
+            # self._config is a snapshot, the file version may have changed since.
+            config = self._config
+            if hasattr(self._votable, "_get_version_checks"):
+                config = {**config, **self._votable._get_version_checks()}
             for element_set in (self.fields, self.params):
                 for element in element_set:
-                    element._setup({}, None)
+                    element._setup(config, None)
 
             if self.ref is None:
                 for element_set in (self.fields, self.params, self.groups, self.links):
@@ -3498,6 +3574,11 @@ class TableElement(
         """
         Convert this VO Table to an `astropy.table.Table` instance.
 
+        .. warning::
+           Variable-length array fields may not be restored
+           identically when round-tripping through the
+           `astropy.table.Table` instance.
+
         Parameters
         ----------
         use_names_over_ids : bool, optional
@@ -3508,10 +3589,10 @@ class TableElement(
            Otherwise (default), use the ID attributes as the column
            names.
 
-        .. warning::
-           Variable-length array fields may not be restored
-           identically when round-tripping through the
-           `astropy.table.Table` instance.
+        Returns
+        -------
+        table : `astropy.table.Table`
+            The converted table.
         """
         from astropy.table import Table
 
@@ -3819,7 +3900,7 @@ class Resource(
     name, documented below.
     """
 
-    def __init__(
+    def __init__(  # ruff: ignore[PLR0917]
         self,
         name=None,
         ID=None,
@@ -4286,6 +4367,7 @@ class VOTableFile(Element, _IDProperty, _DescriptionProperty):
         config["version_1_3_or_later"] = util.version_compare(self.version, "1.3") >= 0
         config["version_1_4_or_later"] = util.version_compare(self.version, "1.4") >= 0
         config["version_1_5_or_later"] = util.version_compare(self.version, "1.5") >= 0
+        config["version_1_6_or_later"] = util.version_compare(self.version, "1.6") >= 0
         return config
 
     # Map VOTable version numbers to namespace URIs and schema information.
@@ -4335,6 +4417,14 @@ class VOTableFile(Element, _IDProperty, _DescriptionProperty):
             "schema_location_value": (
                 "http://www.ivoa.net/xml/VOTable/v1.3"
                 " http://www.ivoa.net/xml/VOTable/VOTable-1.5.xsd"
+            ),
+        },
+        "1.6": {
+            "namespace_uri": "http://www.ivoa.net/xml/VOTable/v1.3",
+            "schema_location_attr": "xsi:schemaLocation",
+            "schema_location_value": (
+                "http://www.ivoa.net/xml/VOTable/v1.3"
+                " http://www.ivoa.net/xml/VOTable/VOTable-1.6.xsd"
             ),
         },
     }
@@ -4708,17 +4798,21 @@ class VOTableFile(Element, _IDProperty, _DescriptionProperty):
             table.format = format
 
     @classmethod
-    def from_table(cls, table, table_id=None):
+    def from_table(cls, table, table_id=None, *, version=None):
         """
         Create a `VOTableFile` instance from a given
         `astropy.table.Table` instance.
 
         Parameters
         ----------
+        table : `astropy.table.Table`
+            The table to convert.
         table_id : str, optional
             Set the given ID attribute on the returned TableElement instance.
+        version : str, optional
+            The VOTable version to write, such as ``"1.6"``. Defaults to 1.4.
         """
-        votable_file = cls()
+        votable_file = cls() if version is None else cls(version=version)
         resource = Resource()
         votable = TableElement.from_table(votable_file, table)
         if table_id is not None:

@@ -1242,6 +1242,9 @@ class TestHDUListFunctions(FitsTestCase):
     @pytest.mark.skipif(
         sys.platform.startswith("win32"), reason="Cannot test on Windows"
     )
+    @pytest.mark.skipif(
+        sys.platform == "emscripten", reason="subprocesses not supported on emscripten"
+    )
     def test_write_hdulist_to_stream(self):
         """
         Unit test for https://github.com/astropy/astropy/issues/7435

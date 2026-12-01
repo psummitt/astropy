@@ -106,6 +106,11 @@ BZIP2_MAGIC = b"\x42\x5a"
 LZMA_MAGIC = b"\xfd7zXZ\x00"
 LZW_MAGIC = b"\x1f\x9d"
 
+# This should be in sync with the default for tiled compression in
+# hdu.compressed.settings; cannot import from there unfortunately.
+
+DEFAULT_GZIP_LEVEL = 6
+
 
 def _is_bz2file(fileobj):
     if HAS_BZ2:
@@ -293,6 +298,15 @@ class _File:
             elif not self.readonly and not self._mmap_available:
                 # Test mmap.flush--see
                 # https://github.com/astropy/astropy/issues/968
+                self.memmap = False
+            elif not self.readonly and sys.platform == "emscripten":
+                # Emscripten's munmap writes a writeable shared mapping back
+                # to whichever file currently holds the file descriptor number
+                # the mapping was created with, so once that descriptor is
+                # closed and reused (as happens when a resized file is
+                # rewritten in update mode), another file gets overwritten.
+                # Emscripten's mmap is an in-memory copy anyway, so nothing is
+                # lost by not using it.
                 self.memmap = False
 
     def __repr__(self):
@@ -568,7 +582,7 @@ class _File:
                     "Use 'update' mode instead"
                 )
             # Handle gzip files
-            kwargs = {"mode": IO_FITS_MODES[mode]}
+            kwargs = {"mode": IO_FITS_MODES[mode], "compresslevel": DEFAULT_GZIP_LEVEL}
             if isinstance(obj_or_name, str):
                 kwargs["filename"] = obj_or_name
             else:

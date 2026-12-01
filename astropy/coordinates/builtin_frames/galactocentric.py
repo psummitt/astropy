@@ -7,8 +7,8 @@ from types import MappingProxyType
 import numpy as np
 
 from astropy import units as u
-from astropy.coordinates import Angle
 from astropy.coordinates import representation as r
+from astropy.coordinates.angles import Angle
 from astropy.coordinates.attributes import (
     CartesianRepresentationAttribute,
     CoordinateAttribute,
@@ -59,7 +59,7 @@ class _StateProxy(MappingView):
 class galactocentric_frame_defaults(ScienceState):
     """Global setting of default values for the frame attributes in the `~astropy.coordinates.Galactocentric` frame.
 
-    These constancts may be updated in future versions of ``astropy``. Note
+    These constants may be updated in future versions of ``astropy``. Note
     that when using `~astropy.coordinates.Galactocentric`, changing values
     here will not affect any attributes that are set explicitly by passing
     values in to the `~astropy.coordinates.Galactocentric`

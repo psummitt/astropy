@@ -2125,6 +2125,23 @@ class TestTableFunctions(FitsTestCase):
             np.testing.assert_array_equal(hdul[1].data["a"], [""])
             np.testing.assert_array_equal(hdul[1].data["b"], [12])
 
+    def test_zero_width_str_column_with_multiple_rows_decodes_to_empty_strings(self):
+        data = np.array([("", 12)] * 3, dtype=[("a", "S"), ("b", "i4")])
+        thdu = fits.BinTableHDU(data)
+        np.testing.assert_array_equal(thdu.data["a"], [""] * 3)
+        np.testing.assert_array_equal(thdu.data["b"], [12] * 3)
+
+    def test_zero_row_table_with_multidim_string_column_keeps_trailing_dims(self):
+        col = fits.Column(
+            name="s", format="10A", dim="(5,2)", array=np.zeros((0, 2), dtype="S5")
+        )
+        fits.BinTableHDU.from_columns([col]).writeto(self.temp("empty_multidim.fits"))
+
+        with fits.open(self.temp("empty_multidim.fits")) as hdul:
+            assert hdul[1].data["s"].dtype == np.dtype("U5")
+            assert hdul[1].data["s"].shape == (0, 2)
+            assert Table(hdul[1].data)["s"].shape == (0, 2)
+
     def test_string_column_padding(self):
         a = ["img1", "img2", "img3a", "p"]
         s = (
@@ -3808,6 +3825,36 @@ class TestVLATables(FitsTestCase):
                 assert np.array_equal(
                     hdu[1].data["empty"][i], np.array([], dtype=np.int32)
                 )
+
+    def test_empty_vla_entry_with_dim(self):
+        """
+        Regression test for
+        https://github.com/astropy/astropy/issues/15105
+
+        A variable-length array column may set a ``dim`` (TDIMn) so that its
+        non-empty entries are reshaped multidimensionally.  An entry with zero
+        elements must still be read back with the natural ``(0,)`` shape: per
+        the FITS standard the TDIMn keyword is not applicable when the VLA
+        descriptor has a size of zero.  Previously the empty entry was reshaped
+        using the column dimension and came back with a spurious shape such as
+        ``(0, 5)``.
+        """
+
+        array = np.array([np.arange(20).reshape((4, 5)), np.array([])], dtype=object)
+        col = fits.Column(name="col", format="PI", array=array, dim="(5, 4)")
+        fits.BinTableHDU.from_columns([col]).writeto(self.temp("empty_dim_vla.fits"))
+        with fits.open(self.temp("empty_dim_vla.fits")) as hdus:
+            # The non-empty entry is still reshaped according to TDIM ...
+            assert hdus[1].data["col"][0].shape == (4, 5)
+            # ... while the empty entry keeps its natural (0,) shape.
+            assert hdus[1].data["col"][1].shape == (0,)
+
+        # Same expectation for the Q (64-bit descriptor) variant.
+        col_q = fits.Column(name="qcol", format="QI", array=array, dim="(5, 4)")
+        fits.BinTableHDU.from_columns([col_q]).writeto(self.temp("empty_dim_qvla.fits"))
+        with fits.open(self.temp("empty_dim_qvla.fits")) as hdus:
+            assert hdus[1].data["qcol"][0].shape == (4, 5)
+            assert hdus[1].data["qcol"][1].shape == (0,)
 
     def test_multidim_VLA_tables(self):
         """

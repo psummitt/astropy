@@ -1,6 +1,7 @@
 # Licensed under a 3-clause BSD style license - see LICENSE.rst
 
 from collections import defaultdict
+from contextlib import nullcontext
 from functools import partial
 
 import numpy as np
@@ -11,10 +12,19 @@ from matplotlib.transforms import Affine2D, Bbox, Transform
 
 from astropy.coordinates import BaseCoordinateFrame, SkyCoord
 from astropy.utils.compat.optional_deps import HAS_PIL
+from astropy.utils.decorators import deprecated_renamed_argument
 from astropy.wcs import WCS
 from astropy.wcs.wcsapi import BaseHighLevelWCS, BaseLowLevelWCS
 
 from ._auto import auto_assign_coord_positions
+from ._quantity_helpers import (
+    convert_grid_args,
+    convert_plot_args,
+    convert_quantities,
+    get_frame_input_units,
+    get_transform_input_units,
+    wrap_data,
+)
 from .coordinates_map import CoordinatesMap
 from .frame import RectangularFrame, RectangularFrame1D
 from .transforms import CoordinateTransform
@@ -258,6 +268,11 @@ class WCSAxes(Axes):
         # the Matplotlib one with no transform, then apply the transform in one
         # go to all the segments that make up the contour map.
 
+        args = convert_grid_args(
+            args,
+            *get_transform_input_units(self, kwargs.get("transform")),
+            wrap_data(kwargs),
+        )
         transform = kwargs.pop("transform", None)
 
         cset = super().contour(*args, **kwargs)
@@ -287,6 +302,11 @@ class WCSAxes(Axes):
         """
         # See notes for contour above.
 
+        args = convert_grid_args(
+            args,
+            *get_transform_input_units(self, kwargs.get("transform")),
+            wrap_data(kwargs),
+        )
         transform = kwargs.pop("transform", None)
 
         cset = super().contourf(*args, **kwargs)
@@ -299,6 +319,14 @@ class WCSAxes(Axes):
             transform_contour_set_inplace(cset, transform)
 
         return cset
+
+    plot = convert_quantities(Axes.plot, convert_args=convert_plot_args)
+    fill = convert_quantities(Axes.fill, convert_args=convert_plot_args)
+    pcolor = convert_quantities(Axes.pcolor, convert_args=convert_grid_args)
+    pcolormesh = convert_quantities(Axes.pcolormesh, convert_args=convert_grid_args)
+    scatter = convert_quantities(Axes.scatter, x=["x"], y=["y"])
+    text = convert_quantities(Axes.text, x=["x"], y=["y"])
+    errorbar = convert_quantities(Axes.errorbar, x=["x", "xerr"], y=["y", "yerr"])
 
     def _transform_plot_args(self, *args, **kwargs):
         """
@@ -347,7 +375,7 @@ class WCSAxes(Axes):
                     " as it is automatically determined by the input coordinate frame."
                 )
 
-            transform = self.get_transform(native_frame)
+            transform = self.get_transform("world")
             kwargs.update({"transform": transform})
 
             args = tuple(plot_data) + args[1:]
@@ -382,6 +410,11 @@ class WCSAxes(Axes):
         --------
         matplotlib.axes.Axes.plot :
             This method is called from this function with all arguments passed to it.
+            Unlike this method, it interprets plain numbers as pixel coordinates by
+            default, and world coordinates only if a ``transform`` constructed with
+            :meth:`~astropy.visualization.wcsaxes.WCSAxes.get_transform` is passed.
+        scatter_coord : The equivalent method for `matplotlib.axes.Axes.scatter`.
+        text_coord : The equivalent method for `matplotlib.axes.Axes.text`.
         """
         args, kwargs = self._transform_plot_args(*args, **kwargs)
 
@@ -415,6 +448,11 @@ class WCSAxes(Axes):
         --------
         matplotlib.axes.Axes.text :
             This method is called from this function with all arguments passed to it.
+            Unlike this method, it interprets plain numbers as pixel coordinates by
+            default, and world coordinates only if a ``transform`` constructed with
+            :meth:`~astropy.visualization.wcsaxes.WCSAxes.get_transform` is passed.
+        plot_coord : The equivalent method for `matplotlib.axes.Axes.plot`.
+        scatter_coord : The equivalent method for `matplotlib.axes.Axes.scatter`.
         """
         args, kwargs = self._transform_plot_args(*args, **kwargs)
 
@@ -446,7 +484,13 @@ class WCSAxes(Axes):
 
         See Also
         --------
-        matplotlib.axes.Axes.scatter : This method is called from this function with all arguments passed to it.
+        matplotlib.axes.Axes.scatter :
+            This method is called from this function with all arguments passed to it.
+            Unlike this method, it interprets plain numbers as pixel coordinates by
+            default, and world coordinates only if a ``transform`` constructed with
+            :meth:`~astropy.visualization.wcsaxes.WCSAxes.get_transform` is passed.
+        plot_coord : The equivalent method for `matplotlib.axes.Axes.plot`.
+        text_coord : The equivalent method for `matplotlib.axes.Axes.text`.
         """
         args, kwargs = self._transform_plot_args(*args, **kwargs)
 
@@ -840,14 +884,27 @@ class WCSAxes(Axes):
                   allows users to plot in pixel/data coordinates (essentially
                   an identity transform) and ``world`` (the default
                   world-to-pixel transformation used to instantiate the
-                  ``WCSAxes`` instance).
+                  ``WCSAxes`` instance). For ``'world'``, the values are
+                  assumed to be in the world units of the WCS.
                 * ``'fk5'`` or ``'galactic'``: return a transformation from
                   the specified frame to the pixel/data coordinates. In this
                   case, the values are assumed to be in degrees.
                 * :class:`~astropy.coordinates.BaseCoordinateFrame` instance.
                   In this case, the values are assumed to be in degrees.
+
+        Notes
+        -----
+        Coordinates given as `~astropy.units.Quantity` objects to plotting
+        methods such as :meth:`~astropy.visualization.wcsaxes.WCSAxes.plot`
+        and :meth:`~astropy.visualization.wcsaxes.WCSAxes.scatter` together
+        with the transform returned by this method are converted to the units
+        given above, apart from when ``frame`` is a
+        :class:`~matplotlib.transforms.Transform`, for which the units are not
+        known.
         """
-        return self._get_transform_no_transdata(frame).inverted() + self.transData
+        transform = self._get_transform_no_transdata(frame).inverted() + self.transData
+        transform._wcsaxes_input_units = get_frame_input_units(self, frame)
+        return transform
 
     def _get_transform_no_transdata(self, frame):
         """
@@ -859,6 +916,9 @@ class WCSAxes(Axes):
             The frame to transform to, as for
             `~astropy.visualization.wcsaxes.WCSAxes.get_transform`.
         """
+        # If the frames that are accepted here or the units of the values that
+        # the transforms expect change, get_frame_input_units in
+        # _quantity_helpers.py has to be updated to match.
         if isinstance(frame, (BaseLowLevelWCS, BaseHighLevelWCS)):
             if isinstance(frame, BaseHighLevelWCS):
                 frame = frame.low_level_wcs
@@ -905,7 +965,8 @@ class WCSAxes(Axes):
                     ["deg", "deg"],
                 )
 
-                if coordinate_transform.same_frames:
+                # The frame and the units both have to match, the world units are not necessarily in degrees.
+                if coordinate_transform.same_frames and coordinate_transform.same_units:
                     return self._transform_pixel2world
                 else:
                     return self._transform_pixel2world + coordinate_transform
@@ -918,14 +979,18 @@ class WCSAxes(Axes):
         if not self.get_visible():
             return
 
-        # Do a draw to populate the self._bboxes list
-        self.draw_wcsaxes(renderer)
+        # Do a draw to populate the self._bboxes list, disabling any actual
+        # drawing commands since some renderers used for layout (e.g. the PGF
+        # measurement renderer) cannot accept them.
+        with getattr(renderer, "_draw_disabled", nullcontext)():
+            self.draw_wcsaxes(renderer)
         bb = [b for b in self._bboxes if b and (b.width != 0 or b.height != 0)]
         bb.append(super().get_tightbbox(renderer, *args, **kwargs))
 
         return Bbox.union(bb)
 
-    def grid(self, b=None, axis="both", *, which="major", **kwargs):
+    @deprecated_renamed_argument("b", "visible", since="8.1")
+    def grid(self, visible=None, axis="both", *, which="major", **kwargs):
         """
         Plot gridlines for both coordinates.
 
@@ -936,7 +1001,7 @@ class WCSAxes(Axes):
 
         Parameters
         ----------
-        b : bool
+        visible : bool
             Whether to show the gridlines.
         axis : 'both', 'x', 'y'
             Which axis to turn the gridlines on/off for.
@@ -955,11 +1020,11 @@ class WCSAxes(Axes):
             )
 
         if axis == "both":
-            self.coords.grid(draw_grid=b, **kwargs)
+            self.coords.grid(draw_grid=visible, **kwargs)
         elif axis == "x":
-            self.coords[0].grid(draw_grid=b, **kwargs)
+            self.coords[0].grid(draw_grid=visible, **kwargs)
         elif axis == "y":
-            self.coords[1].grid(draw_grid=b, **kwargs)
+            self.coords[1].grid(draw_grid=visible, **kwargs)
         else:
             raise ValueError("axis should be one of x/y/both")
 

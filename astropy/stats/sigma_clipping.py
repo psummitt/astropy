@@ -37,6 +37,22 @@ def _make_masked(data, mask, **kwargs):
         return np.ma.MaskedArray(data, mask, **kwargs)
 
 
+def _nanbiweight_location(
+    data: ArrayLike,
+    axis: int | tuple[int, ...] | None = None,
+) -> float | NDArray:
+    """biweight_location function that ignores NaNs."""
+    return biweight_location(data, axis=axis, ignore_nan=True)
+
+
+def _nanbiweight_scale(
+    data: ArrayLike,
+    axis: int | tuple[int, ...] | None = None,
+) -> float | NDArray:
+    """biweight_scale function that ignores NaNs."""
+    return biweight_scale(data, axis=axis, ignore_nan=True)
+
+
 class SigmaClip:
     """
     Class to perform sigma clipping.
@@ -54,6 +70,14 @@ class SigmaClip:
 
         center = cenfunc(data [, axis=])
         std = stdfunc(data [, axis=])
+
+    Each iteration computes ``center`` and ``std`` from the values kept
+    by the previous iterations. The clipped pixels are those outside
+    the bounds of the final iteration, so a value rejected in an earlier
+    iteration is included again if the final bounds admit it. If an
+    iteration rejects every remaining value, its bounds are the final
+    bounds. With ``grow``, a pixel rejected or grown in any iteration
+    stays rejected.
 
     Invalid data values (i.e., NaN or inf) are automatically clipped.
 
@@ -95,21 +119,29 @@ class SigmaClip:
         achieved prior to ``maxiters`` iterations, the clipping
         iterations will stop. The default is 5.
 
-    cenfunc : {'median', 'mean'} or callable, optional
+    cenfunc : {'median', 'mean', 'biweight'} or callable, optional
         The statistic or callable function/object used to compute
-        the center value for the clipping. If using a callable
-        function/object and the ``axis`` keyword is used, then it must
-        be able to ignore NaNs (e.g., `numpy.nanmean`) and it must have
-        an ``axis`` keyword to return an array with axis dimension(s)
-        removed. The default is ``'median'``.
+        the center value for the clipping. The ``'biweight'`` option
+        uses the NaN-aware `~astropy.stats.biweight_location` function
+        with its default tuning constant. Unlike ``'median'`` and
+        ``'mean'``, it does not use the fast C implementation of the
+        clipping loop. If using a callable function/object and the
+        ``axis`` keyword is used, then it must be able to ignore NaNs
+        (e.g., `numpy.nanmean`) and it must have an ``axis`` keyword
+        to return an array with axis dimension(s) removed. The default
+        is ``'median'``.
 
-    stdfunc : {'std', 'mad_std'} or callable, optional
+    stdfunc : {'std', 'mad_std', 'biweight'} or callable, optional
         The statistic or callable function/object used to compute the
-        standard deviation about the center value. If using a callable
-        function/object and the ``axis`` keyword is used, then it must
-        be able to ignore NaNs (e.g., `numpy.nanstd`) and it must have
-        an ``axis`` keyword to return an array with axis dimension(s)
-        removed. The default is ``'std'``.
+        standard deviation about the center value. The ``'biweight'``
+        option uses the NaN-aware `~astropy.stats.biweight_scale`
+        function with its default tuning constant. Unlike ``'std'``
+        and ``'mad_std'``, it does not use the fast C implementation
+        of the clipping loop. If using a callable function/object and
+        the ``axis`` keyword is used, then it must be able to ignore
+        NaNs (e.g., `numpy.nanstd`) and it must have an ``axis``
+        keyword to return an array with axis dimension(s) removed. The
+        default is ``'std'``.
 
     grow : float or `False`, optional
         Radius within which to mask the neighbouring pixels of those
@@ -171,14 +203,14 @@ class SigmaClip:
     standard deviation is higher.
     """
 
-    def __init__(
+    def __init__(  # ruff: ignore[PLR0917]
         self,
         sigma: float = 3.0,
         sigma_lower: float | None = None,
         sigma_upper: float | None = None,
         maxiters: int | None = 5,
-        cenfunc: Literal["median", "mean"] | Callable = "median",
-        stdfunc: Literal["std", "mad_std"] | Callable = "std",
+        cenfunc: Literal["median", "mean", "biweight"] | Callable = "median",
+        stdfunc: Literal["std", "mad_std", "biweight"] | Callable = "std",
         grow: float | Literal[False] | None = False,
     ) -> None:
         self.sigma = sigma
@@ -189,9 +221,6 @@ class SigmaClip:
         self.stdfunc = stdfunc
         self._cenfunc_parsed = self._parse_cenfunc(cenfunc)
         self._stdfunc_parsed = self._parse_stdfunc(stdfunc)
-        self._min_value = np.nan
-        self._max_value = np.nan
-        self._niterations = 0
         self.grow = grow
 
         # This just checks that SciPy is available, to avoid failing
@@ -225,7 +254,7 @@ class SigmaClip:
 
     @staticmethod
     def _parse_cenfunc(
-        cenfunc: Literal["median", "mean"] | Callable | None,
+        cenfunc: Literal["median", "mean", "biweight"] | Callable | None,
     ) -> Callable | None:
         if isinstance(cenfunc, str):
             if cenfunc == "median":
@@ -234,6 +263,9 @@ class SigmaClip:
             elif cenfunc == "mean":
                 cenfunc = nanmean
 
+            elif cenfunc == "biweight":
+                cenfunc = _nanbiweight_location
+
             else:
                 raise ValueError(f"{cenfunc} is an invalid cenfunc.")
 
@@ -241,13 +273,15 @@ class SigmaClip:
 
     @staticmethod
     def _parse_stdfunc(
-        stdfunc: Literal["std", "mad_std"] | Callable | None,
+        stdfunc: Literal["std", "mad_std", "biweight"] | Callable | None,
     ) -> Callable | None:
         if isinstance(stdfunc, str):
             if stdfunc == "std":
                 stdfunc = nanstd
             elif stdfunc == "mad_std":
                 stdfunc = nanmadstd
+            elif stdfunc == "biweight":
+                stdfunc = _nanbiweight_scale
             else:
                 raise ValueError(f"{stdfunc} is an invalid stdfunc.")
 
@@ -257,15 +291,20 @@ class SigmaClip:
         self,
         data: ArrayLike,
         axis: int | tuple[int, ...] | None = None,
-    ) -> None:
+    ) -> tuple[float | NDArray, float | NDArray]:
+        # The bounds are returned rather than stored on the instance so
+        # that a single SigmaClip instance can be safely called
+        # concurrently from multiple threads.
         # ignore RuntimeWarning if the array (or along an axis) has only
         # NaNs
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=RuntimeWarning)
             cen = self._cenfunc_parsed(data, axis=axis)
             std = self._stdfunc_parsed(data, axis=axis)
-            self._min_value = cen - (std * self.sigma_lower)
-            self._max_value = cen + (std * self.sigma_upper)
+            min_value = cen - (std * self.sigma_lower)
+            max_value = cen + (std * self.sigma_upper)
+
+        return min_value, max_value
 
     def _sigmaclip_fast(
         self,
@@ -288,7 +327,13 @@ class SigmaClip:
         else:
             unit = None
 
-        if copy is False and masked is False and data.dtype.kind != "f":
+        axis_none = axis is None
+        if (
+            copy is False
+            and masked is False
+            and not axis_none
+            and data.dtype.kind != "f"
+        ):
             raise Exception(
                 "cannot mask non-floating-point array with NaN "
                 "values, set copy=True or masked=True to avoid "
@@ -317,10 +362,8 @@ class SigmaClip:
             )
             axis = -1
 
-        if data_reshaped.dtype.kind != "f" or data_reshaped.dtype.itemsize > 8:
-            data_reshaped = data_reshaped.astype(float)
-
-        # Any unmasked infinities or nans?
+        # Any unmasked infinities or nans? This check comes before the
+        # float conversion so that non-numeric input raises a TypeError.
         mask = ~np.isfinite(data_reshaped)
         if np.any(mask):
             warnings.warn(
@@ -328,6 +371,9 @@ class SigmaClip:
                 "infs), which were automatically clipped.",
                 AstropyUserWarning,
             )
+
+        if data_reshaped.dtype.kind != "f" or data_reshaped.dtype.itemsize > 8:
+            data_reshaped = data_reshaped.astype(float)
 
         # Get unmasked data and its possible mask.
         data_reshaped, mask_reshaped = get_data_and_mask(data_reshaped)
@@ -358,7 +404,18 @@ class SigmaClip:
             )
 
         if masked:
+            if unit is not None:
+                # The unit is attached before the mask because applying
+                # a unit to a `~numpy.ma.MaskedArray` returns a Quantity
+                # without the mask.
+                data = data << unit
             result = _make_masked(data, mask, copy=copy)
+        elif axis_none:
+            # Match the documented axis=None, masked=False behavior:
+            # return a flattened array with the clipped values removed.
+            # The input data are never modified in this case.
+            data, _ = get_data_and_mask(data)
+            result = data[~mask]
         else:
             data, _ = get_data_and_mask(data)
             if data.dtype.kind != "f":
@@ -371,8 +428,14 @@ class SigmaClip:
                     result = data
             result[mask] = np.nan
 
+        if axis_none:
+            # Match the scalar bounds of the axis=None Python code path
+            bound_lo = bound_lo[()]
+            bound_hi = bound_hi[()]
+
         if unit is not None:
-            result = result << unit
+            if not masked:
+                result = result << unit
             bound_lo = bound_lo << unit
             bound_hi = bound_hi << unit
 
@@ -392,7 +455,10 @@ class SigmaClip:
         Sigma clip when ``axis`` is None and ``grow`` is not >0.
 
         In this simple case, we remove clipped elements from the
-        flattened array during each iteration.
+        flattened array during each iteration. The returned values are
+        all of the valid values within the final bounds, so a value
+        rejected in an earlier iteration is included again if the
+        final bounds admit it.
         """
         # remove masked values and convert to ndarray
         filtered_data, mask = get_data_and_mask(data)
@@ -410,19 +476,33 @@ class SigmaClip:
                 "infs), which were automatically clipped.",
                 AstropyUserWarning,
             )
+        valid_data = filtered_data
 
         nchanged = 1
         iteration = 0
+        min_value = max_value = np.nan
         while nchanged != 0 and (iteration < self.maxiters):
             iteration += 1
             size = filtered_data.size
-            self._compute_bounds(filtered_data, axis=None)
+            min_value, max_value = self._compute_bounds(filtered_data, axis=None)
             filtered_data = filtered_data[
-                (filtered_data >= self._min_value) & (filtered_data <= self._max_value)
+                (filtered_data >= min_value) & (filtered_data <= max_value)
             ]
+            if filtered_data.size == 0:
+                # Every remaining value was rejected. Keep the bounds
+                # from this iteration so that the masked output masks
+                # all values, instead of recomputing NaN bounds from
+                # the empty array (which would mask nothing).
+                break
             nchanged = size - filtered_data.size
 
-        self._niterations = iteration
+        if iteration > 0:
+            # The survivors are all of the valid values within the final
+            # bounds, which may include values rejected in an earlier
+            # iteration when the bounds widened.
+            filtered_data = valid_data[
+                (valid_data >= min_value) & (valid_data <= max_value)
+            ]
 
         if masked:
             # For masked output, calculate the new mask. Since filtered_data
@@ -430,15 +510,11 @@ class SigmaClip:
             # to ignore RuntimeWarnings for comparisons with NaN.
             # TODO: move np.isfinite call above before reshape for reuse here.
             with np.errstate(invalid="ignore"):
-                clip_mask = (
-                    ~np.isfinite(data)
-                    | (data < self._min_value)
-                    | (data > self._max_value)
-                )
+                clip_mask = ~np.isfinite(data) | (data < min_value) | (data > max_value)
             filtered_data = _make_masked(data, clip_mask, copy=copy)
 
         if return_bounds:
-            return filtered_data, self._min_value, self._max_value
+            return filtered_data, min_value, max_value
         else:
             return filtered_data
 
@@ -459,7 +535,12 @@ class SigmaClip:
         Sigma clip the data when ``axis`` or ``grow`` is specified.
 
         In this case, we replace clipped values with NaNs as placeholder
-        values.
+        values. Without ``grow``, the returned values are all of the
+        valid values within the final bounds, so a value rejected in an
+        earlier iteration is included again if the final bounds admit
+        it. With ``grow``, a value rejected (or grown) in any iteration
+        stays rejected, because grown values are not defined by the
+        bounds.
         """
         data, mask = get_data_and_mask(data)
         if data.dtype.kind != "f":
@@ -514,28 +595,55 @@ class SigmaClip:
 
         nchanged = 1
         iteration = 0
+        min_value = max_value = np.nan
         while nchanged != 0 and (iteration < self.maxiters):
             iteration += 1
-            self._compute_bounds(filtered_data, axis=axis)
-            if not np.isscalar(self._min_value):
-                self._min_value = self._min_value.reshape(mshape)
-                self._max_value = self._max_value.reshape(mshape)
+            prev_min_value = min_value
+            prev_max_value = max_value
+            min_value, max_value = self._compute_bounds(filtered_data, axis=axis)
+            if not np.isscalar(min_value):
+                min_value = min_value.reshape(mshape)
+                max_value = max_value.reshape(mshape)
+            if iteration > 1:
+                # Where the previous iteration rejected every remaining
+                # value, keep its bounds instead of the NaN bounds of the
+                # empty set, so that those values stay rejected
+                if axis is None:
+                    if not np.any(np.isfinite(filtered_data)):
+                        min_value = prev_min_value
+                        max_value = prev_max_value
+                else:
+                    emptied = ~np.any(
+                        np.isfinite(filtered_data), axis=axis, keepdims=True
+                    )
+                    min_value = np.where(emptied, prev_min_value, min_value)
+                    max_value = np.where(emptied, prev_max_value, max_value)
 
             with np.errstate(invalid="ignore"):
                 # Since these comparisons are always False for NaNs, the
                 # resulting mask contains only newly-rejected pixels and
                 # we can dilate it without growing masked pixels more
                 # than once.
-                new_mask = (filtered_data < self._min_value) | (
-                    filtered_data > self._max_value
-                )
+                new_mask = (filtered_data < min_value) | (filtered_data > max_value)
             if self.grow:
                 new_mask = self._binary_dilation(new_mask, kernel)
             filtered_data[new_mask] = np.nan
             nchanged = np.count_nonzero(new_mask)
             del new_mask
 
-        self._niterations = iteration
+        if not self.grow and iteration > 0:
+            # The survivors are all of the valid values within the final
+            # bounds. The values rejected in an earlier iteration that
+            # lie within them are restored. The values kept by the last
+            # iteration already lie within them.
+            with np.errstate(invalid="ignore"):
+                readmit = (
+                    ~bad_mask
+                    & np.isnan(filtered_data)
+                    & (data >= min_value)
+                    & (data <= max_value)
+                )
+            filtered_data[readmit] = data[readmit]
 
         if masked:
             # create an output masked array
@@ -543,7 +651,7 @@ class SigmaClip:
             filtered_data = _make_masked(filtered_data, result_mask, copy=copy)
 
         if return_bounds:
-            return filtered_data, self._min_value, self._max_value
+            return filtered_data, min_value, max_value
         else:
             return filtered_data
 
@@ -617,7 +725,7 @@ class SigmaClip:
             was a masked array, then the output `~numpy.ndarray` will
             also contain ``np.nan`` where the input mask was `True`. If
             ``return_bounds=True`` then the returned minimum and maximum
-            clipping thresholds will be be `~numpy.ndarray`\\s.
+            clipping thresholds will be `~numpy.ndarray`\\s.
         """
         data = np.asanyarray(data)
 
@@ -628,7 +736,7 @@ class SigmaClip:
                 result = np.full(data.shape, np.nan)
 
             if return_bounds:
-                return result, self._min_value, self._max_value
+                return result, np.nan, np.nan
             else:
                 return result
 
@@ -637,7 +745,6 @@ class SigmaClip:
         if (
             self.cenfunc in ("mean", "median")
             and self.stdfunc in ("std", "mad_std")
-            and axis is not None
             and not self.grow
         ):
             return self._sigmaclip_fast(
@@ -658,14 +765,14 @@ class SigmaClip:
             )
 
 
-def sigma_clip(
+def sigma_clip(  # ruff: ignore[PLR0917]
     data: ArrayLike,
     sigma: float = 3.0,
     sigma_lower: float | None = None,
     sigma_upper: float | None = None,
     maxiters: int | None = 5,
-    cenfunc: Literal["median", "mean"] | Callable = "median",
-    stdfunc: Literal["std", "mad_std"] | Callable = "std",
+    cenfunc: Literal["median", "mean", "biweight"] | Callable = "median",
+    stdfunc: Literal["std", "mad_std", "biweight"] | Callable = "std",
     axis: int | tuple[int, ...] | None = None,
     masked: bool | None = True,
     return_bounds: bool | None = False,
@@ -688,6 +795,14 @@ def sigma_clip(
 
         center = cenfunc(data [, axis=])
         std = stdfunc(data [, axis=])
+
+    Each iteration computes ``center`` and ``std`` from the values kept
+    by the previous iterations. The clipped pixels are those outside
+    the bounds of the final iteration, so a value rejected in an earlier
+    iteration is included again if the final bounds admit it. If an
+    iteration rejects every remaining value, its bounds are the final
+    bounds. With ``grow``, a pixel rejected or grown in any iteration
+    stays rejected.
 
     Invalid data values (i.e., NaN or inf) are automatically clipped.
 
@@ -732,21 +847,29 @@ def sigma_clip(
         achieved prior to ``maxiters`` iterations, the clipping
         iterations will stop. The default is 5.
 
-    cenfunc : {'median', 'mean'} or callable, optional
+    cenfunc : {'median', 'mean', 'biweight'} or callable, optional
         The statistic or callable function/object used to compute
-        the center value for the clipping. If using a callable
-        function/object and the ``axis`` keyword is used, then it must
-        be able to ignore NaNs (e.g., `numpy.nanmean`) and it must have
-        an ``axis`` keyword to return an array with axis dimension(s)
-        removed. The default is ``'median'``.
+        the center value for the clipping. The ``'biweight'`` option
+        uses the NaN-aware `~astropy.stats.biweight_location` function
+        with its default tuning constant. Unlike ``'median'`` and
+        ``'mean'``, it does not use the fast C implementation of the
+        clipping loop. If using a callable function/object and the
+        ``axis`` keyword is used, then it must be able to ignore NaNs
+        (e.g., `numpy.nanmean`) and it must have an ``axis`` keyword
+        to return an array with axis dimension(s) removed. The default
+        is ``'median'``.
 
-    stdfunc : {'std', 'mad_std'} or callable, optional
+    stdfunc : {'std', 'mad_std', 'biweight'} or callable, optional
         The statistic or callable function/object used to compute the
-        standard deviation about the center value. If using a callable
-        function/object and the ``axis`` keyword is used, then it must
-        be able to ignore NaNs (e.g., `numpy.nanstd`) and it must have
-        an ``axis`` keyword to return an array with axis dimension(s)
-        removed. The default is ``'std'``.
+        standard deviation about the center value. The ``'biweight'``
+        option uses the NaN-aware `~astropy.stats.biweight_scale`
+        function with its default tuning constant. Unlike ``'std'``
+        and ``'mad_std'``, it does not use the fast C implementation
+        of the clipping loop. If using a callable function/object and
+        the ``axis`` keyword is used, then it must be able to ignore
+        NaNs (e.g., `numpy.nanstd`) and it must have an ``axis``
+        keyword to return an array with axis dimension(s) removed. The
+        default is ``'std'``.
 
     axis : None or int or tuple of int, optional
         The axis or axes along which to sigma clip the data. If `None`,
@@ -931,21 +1054,29 @@ class SigmaClippedStats:
         achieved prior to ``maxiters`` iterations, the clipping
         iterations will stop. The default is 5.
 
-    cenfunc : {'median', 'mean'} or callable, optional
+    cenfunc : {'median', 'mean', 'biweight'} or callable, optional
         The statistic or callable function/object used to compute
-        the center value for the clipping. If using a callable
-        function/object and the ``axis`` keyword is used, then it must
-        be able to ignore NaNs (e.g., `numpy.nanmean`) and it must have
-        an ``axis`` keyword to return an array with axis dimension(s)
-        removed. The default is ``'median'``.
+        the center value for the clipping. The ``'biweight'`` option
+        uses the NaN-aware `~astropy.stats.biweight_location` function
+        with its default tuning constant. Unlike ``'median'`` and
+        ``'mean'``, it does not use the fast C implementation of the
+        clipping loop. If using a callable function/object and the
+        ``axis`` keyword is used, then it must be able to ignore NaNs
+        (e.g., `numpy.nanmean`) and it must have an ``axis`` keyword
+        to return an array with axis dimension(s) removed. The default
+        is ``'median'``.
 
-    stdfunc : {'std', 'mad_std'} or callable, optional
+    stdfunc : {'std', 'mad_std', 'biweight'} or callable, optional
         The statistic or callable function/object used to compute the
-        standard deviation about the center value. If using a callable
-        function/object and the ``axis`` keyword is used, then it must
-        be able to ignore NaNs (e.g., `numpy.nanstd`) and it must have
-        an ``axis`` keyword to return an array with axis dimension(s)
-        removed. The default is ``'std'``.
+        standard deviation about the center value. The ``'biweight'``
+        option uses the NaN-aware `~astropy.stats.biweight_scale`
+        function with its default tuning constant. Unlike ``'std'``
+        and ``'mad_std'``, it does not use the fast C implementation
+        of the clipping loop. If using a callable function/object and
+        the ``axis`` keyword is used, then it must be able to ignore
+        NaNs (e.g., `numpy.nanstd`) and it must have an ``axis``
+        keyword to return an array with axis dimension(s) removed. The
+        default is ``'std'``.
 
     axis : None or int or tuple of int, optional
         The axis or axes along which to sigma clip the data. If `None`,
@@ -987,8 +1118,8 @@ class SigmaClippedStats:
         sigma_lower: float | None = None,
         sigma_upper: float | None = None,
         maxiters: int = 5,
-        cenfunc: Literal["median", "mean"] | Callable = "median",
-        stdfunc: Literal["std", "mad_std"] | Callable = "std",
+        cenfunc: Literal["median", "mean", "biweight"] | Callable = "median",
+        stdfunc: Literal["std", "mad_std", "biweight"] | Callable = "std",
         axis: int | tuple[int, ...] | None = None,
         grow: float | Literal[False] | None = False,
     ) -> None:
@@ -1086,7 +1217,7 @@ class SigmaClippedStats:
         self, median_factor: float = 3.0, mean_factor: float = 2.0
     ) -> float | NDArray:
         """
-        Calculate the mode of the data using a estimator of the form
+        Calculate the mode of the data using an estimator of the form
         ``(median_factor * median) - (mean_factor * mean)``.
 
         NaN values are ignored.
@@ -1216,7 +1347,7 @@ class SigmaClippedStats:
         return mad_std(self.data, axis=self.axis, ignore_nan=True)
 
 
-def sigma_clipped_stats(
+def sigma_clipped_stats(  # ruff: ignore[PLR0917]
     data: ArrayLike,
     mask: NDArray | None = None,
     mask_value: float | None = None,
@@ -1224,8 +1355,8 @@ def sigma_clipped_stats(
     sigma_lower: float | None = None,
     sigma_upper: float | None = None,
     maxiters: int | None = 5,
-    cenfunc: Literal["median", "mean"] | Callable = "median",
-    stdfunc: Literal["std", "mad_std"] | Callable = "std",
+    cenfunc: Literal["median", "mean", "biweight"] | Callable = "median",
+    stdfunc: Literal["std", "mad_std", "biweight"] | Callable = "std",
     std_ddof: int = 0,
     axis: int | tuple[int, ...] | None = None,
     grow: float | Literal[False] | None = False,
@@ -1270,21 +1401,29 @@ def sigma_clipped_stats(
         achieved prior to ``maxiters`` iterations, the clipping
         iterations will stop. The default is 5.
 
-    cenfunc : {'median', 'mean'} or callable, optional
+    cenfunc : {'median', 'mean', 'biweight'} or callable, optional
         The statistic or callable function/object used to compute
-        the center value for the clipping. If using a callable
-        function/object and the ``axis`` keyword is used, then it must
-        be able to ignore NaNs (e.g., `numpy.nanmean`) and it must have
-        an ``axis`` keyword to return an array with axis dimension(s)
-        removed. The default is ``'median'``.
+        the center value for the clipping. The ``'biweight'`` option
+        uses the NaN-aware `~astropy.stats.biweight_location` function
+        with its default tuning constant. Unlike ``'median'`` and
+        ``'mean'``, it does not use the fast C implementation of the
+        clipping loop. If using a callable function/object and the
+        ``axis`` keyword is used, then it must be able to ignore NaNs
+        (e.g., `numpy.nanmean`) and it must have an ``axis`` keyword
+        to return an array with axis dimension(s) removed. The default
+        is ``'median'``.
 
-    stdfunc : {'std', 'mad_std'} or callable, optional
+    stdfunc : {'std', 'mad_std', 'biweight'} or callable, optional
         The statistic or callable function/object used to compute the
-        standard deviation about the center value. If using a callable
-        function/object and the ``axis`` keyword is used, then it must
-        be able to ignore NaNs (e.g., `numpy.nanstd`) and it must have
-        an ``axis`` keyword to return an array with axis dimension(s)
-        removed. The default is ``'std'``.
+        standard deviation about the center value. The ``'biweight'``
+        option uses the NaN-aware `~astropy.stats.biweight_scale`
+        function with its default tuning constant. Unlike ``'std'``
+        and ``'mad_std'``, it does not use the fast C implementation
+        of the clipping loop. If using a callable function/object and
+        the ``axis`` keyword is used, then it must be able to ignore
+        NaNs (e.g., `numpy.nanstd`) and it must have an ``axis``
+        keyword to return an array with axis dimension(s) removed. The
+        default is ``'std'``.
 
     std_ddof : int, optional
         The delta degrees of freedom for the standard deviation

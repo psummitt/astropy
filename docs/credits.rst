@@ -23,6 +23,7 @@ Core Package Contributors
 * Akeem
 * Akshat Dixit
 * Al Niessner
+* Alasdair Wilson
 * Albert Y\. Shih
 * Albert Zhang
 * Aleh Khvalko
@@ -47,6 +48,7 @@ Core Package Contributors
 * Andreas Faisst
 * Andreas Michael Hermansen
 * Andrej Rode
+* Andrej Zhilenkov
 * Andrew Hearin
 * Andrii Oriekhov
 * Andy Casey
@@ -69,6 +71,7 @@ Core Package Contributors
 * Asra Nizami
 * athul
 * Austen Groener
+* awss
 * Axel Donath
 * Azalee Bostroem
 * Bastian Beischer
@@ -85,6 +88,7 @@ Core Package Contributors
 * Bili Dong
 * Bill Cleveland
 * Bill Wolf
+* Bing Gao
 * Bodhi Silberling
 * Bogdan Nicula
 * Bojan Nikolic
@@ -108,6 +112,7 @@ Core Package Contributors
 * Charalampos Stratakis
 * Chiara Marmo
 * Chris Beaumont
+* Chris Garling
 * Chris Hanley
 * Chris Osborne
 * Chris Simpson
@@ -123,7 +128,6 @@ Core Package Contributors
 * Conor MacBride
 * Cristian Ardelean
 * Curtis McCully
-* Cyrus
 * Damien LaRocque
 * Dan Foreman-Mackey
 * Dan P\. Cunningham
@@ -145,15 +149,20 @@ Core Package Contributors
 * David Shiga
 * David Shupe
 * David Stansby
+* David Woods
+* Debajeet Mandal
 * Deen-Dot
 * Demitri Muna
 * Derek Homeier
 * Devin Crichton
+* Dhevenddra K G
 * Dhruv Yadav
 * Diego Alonso
 * Diego Asterio de Zaballa
 * disha
+* Dmitry Rantovov
 * Dominik Klaes
+* dormando
 * Doron Behar
 * Doug Branton
 * Douglas Burke
@@ -192,6 +201,7 @@ Core Package Contributors
 * Felipe Gameleira
 * Felix Yan
 * Finn Womack
+* Florian Bourgey
 * fockez
 * Francesc Vilardell
 * Francesco Biscani
@@ -209,6 +219,7 @@ Core Package Contributors
 * Giang Nguyen
 * Gilles Landais
 * Giorgio Calderone
+* gitpsii
 * Gordon Gibb
 * Graham Kanarek
 * Grant Jenks
@@ -219,12 +230,14 @@ Core Package Contributors
 * Gyanendra Shukla
 * Hannes Breytenbach
 * Hans Moritz Günther
+* Harmen Stoppels
 * Harry Ferguson
 * Harshada Raut
 * Heinz-Alexander Fuetterer
 * Helen Sherwood-Taylor
 * Hélvio Peixoto
 * Henrike F\.
+* Henrique Carvalho
 * Henry Schreiner
 * Himanshu Pathak
 * homeboy445
@@ -233,6 +246,7 @@ Core Package Contributors
 * Hugo Buddelmeijer
 * Humna Awan
 * iamsoto
+* Iason Krommydas
 * Igor Lemos
 * Ikbar Faiz
 * ikkamens
@@ -241,6 +255,7 @@ Core Package Contributors
 * J\. Goutin
 * J\. Xavier Prochaska
 * Jackson Hayward
+* Jake Mitchell
 * Jake VanderPlas
 * Jakob Maljaars
 * James Davies
@@ -312,6 +327,7 @@ Core Package Contributors
 * Kieran Leschinski
 * Kim Searle
 * Kirill Tchernyshyov
+* Kris Cooper
 * Kris Stern
 * Kristin Berry
 * Kunam Balaram Reddy
@@ -343,6 +359,7 @@ Core Package Contributors
 * Luigi Paioro
 * Luke G\. Bouma
 * Luke Kelley
+* Luvya Rana
 * Luz Paz
 * M Bussonnier
 * M\. Atakan Gürkan
@@ -361,6 +378,7 @@ Core Package Contributors
 * Manodeep Sinha
 * Manon Marchand
 * Marcello Nascif
+* Marcin Juszkiewicz
 * Mark Fardal
 * Mark Taylor
 * Markus Demleitner
@@ -386,6 +404,7 @@ Core Package Contributors
 * Max Voronkov
 * Maximilian Linhoff
 * Maximillian Weber
+* Mayank Singh
 * Médéric Boquien
 * Megan Sosey
 * Melissa Weber Mendonça
@@ -414,6 +433,7 @@ Core Package Contributors
 * Miruna Oprescu
 * Moataz Hisham
 * Mohan Agrawal
+* Mohit Arvind Khakharia
 * Mohsin Mehmood
 * Molly Peeples
 * Mridul Seth
@@ -423,6 +443,8 @@ Core Package Contributors
 * Nabil Freij
 * Nadia Dencheva
 * Naksh Yadav
+* Nallela Siddartha
+* Nathan Goldbaum
 * Nathanial Hendler
 * Nathaniel Starkman
 * Naveen Selvadurai
@@ -444,6 +466,7 @@ Core Package Contributors
 * Ole Streicher
 * Om S Habib
 * omahs
+* Onkar_Raskar
 * Orion Poplawski
 * orionlee
 * P\. L\. Lim
@@ -514,9 +537,11 @@ Core Package Contributors
 * Sam Lee
 * Sam Van Kooten
 * Sam Verstocken
+* Samarth D N
 * Samruddhi Khandale
 * Samuel Brice
 * Sandeep Desai
+* Sanjay Santhanam
 * Sanjeev Dubey
 * Sara Ogaz
 * Sarah Graves
@@ -545,7 +570,10 @@ Core Package Contributors
 * Shresth Verma
 * Shreya Vernekar
 * Shreyas Bapat
+* Shridhar Panigrahi
+* Shubham Shinde
 * Sigurd Næss
+* Simon Aguilera
 * Simon Alinder
 * Simon Conseil
 * Simon Gibbons
@@ -598,17 +626,19 @@ Core Package Contributors
 * Tom Kooij
 * Tomas Babej
 * Tyler Finethy
+* Vanshaj Poonia
 * Varun Kasyap Pentamaraju
 * Varun Nikam
 * Vatsala Swaroop
-* veyron
 * Víctor Terrón
 * Víctor Zabalza
 * Victoria Dye
+* Vignesh Komma
 * Vinayak Mehta
 * Vishnunarayan K\. I\.
 * Vishwas
 * Vital Fernández
+* Vladimir Babin
 * Volodymyr Savchenko
 * VSN Reddy Janga
 * Wang Rui
@@ -616,6 +646,7 @@ Core Package Contributors
 * William Jamieson
 * Wolfgang Kerzendorf
 * xbreak
+* Xinghang Yu
 * xuewc
 * Yannick Copin
 * Yaocheng Chen

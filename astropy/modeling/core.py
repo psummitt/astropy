@@ -3762,7 +3762,7 @@ class CompoundModel(Model):
         expects for the Model class.
 
         The parameter objects that the attributes point to are the same
-        objects as in the constiutent models. Changes made to parameter
+        objects as in the constituent models. Changes made to parameter
         values to either are seen by both.
 
         Prior to calling this, none of the associated attributes will
@@ -4380,6 +4380,14 @@ def fix_inputs(modelinstance, values, bounding_boxes=None, selector_args=None):
         A dictionary where the key identifies which input to fix
         and its value is the value to fix it at. The key may either be the
         name of the input or a number reflecting its order in the inputs.
+    bounding_boxes : dict, optional
+        A dictionary of bounding boxes for the fixed model, keyed on the fixed
+        input values, from which a `~astropy.modeling.bounding_box.CompoundBoundingBox`
+        is constructed. If not given, the returned model has no bounding box.
+    selector_args : list of tuple, optional
+        The selector arguments used to construct the compound bounding box from
+        ``bounding_boxes``. If not given, defaults to ``(key, True)`` for each
+        input named in ``values``.
 
     Examples
     --------
@@ -4426,7 +4434,7 @@ def bind_bounding_box(modelinstance, bounding_box, ignored=None, order="C"):
     )
 
 
-def bind_compound_bounding_box(
+def bind_compound_bounding_box(  # ruff: ignore[PLR0917]
     modelinstance,
     bounding_boxes,
     selector_args,
@@ -4494,13 +4502,16 @@ def custom_model(*args, fit_deriv=None):
 
     Parameters
     ----------
-    func : function
+    func : function, optional
         Function which defines the model.  It should take N positional
         arguments where ``N`` is dimensions of the model (the number of
         independent variable in the model), and any number of keyword arguments
         (the parameters).  It must return the value of the model (typically as
         an array, but can also be a scalar for scalar inputs).  This
         corresponds to the `~astropy.modeling.Model.evaluate` method.
+        This is the only positional argument accepted, and it is omitted when
+        `custom_model` is used as a decorator with keyword arguments (see the
+        examples below).
     fit_deriv : function, optional
         Function which defines the Jacobian derivative of the model. I.e., the
         derivative with respect to the *parameters* of the model.  It should
@@ -4518,7 +4529,9 @@ def custom_model(*args, fit_deriv=None):
         >>> def sine_model(x, amplitude=1., frequency=1.):
         ...     return amplitude * np.sin(2 * np.pi * frequency * x)
         >>> def sine_deriv(x, amplitude=1., frequency=1.):
-        ...     return 2 * np.pi * amplitude * np.cos(2 * np.pi * frequency * x)
+        ...     d_amplitude = np.sin(2 * np.pi * frequency * x)
+        ...     d_frequency = 2 * np.pi * x * amplitude * np.cos(2 * np.pi * frequency * x)
+        ...     return [d_amplitude, d_frequency]
         >>> SineModel = custom_model(sine_model, fit_deriv=sine_deriv)
 
     Create an instance of the custom model and evaluate it::
@@ -4526,6 +4539,11 @@ def custom_model(*args, fit_deriv=None):
         >>> model = SineModel()
         >>> model(0.25)  # doctest: +FLOAT_CMP
         1.0
+
+    ``fit_deriv`` returns one derivative for each parameter::
+
+        >>> np.shape(model.fit_deriv(np.linspace(0, 1, 5), *model.parameters))
+        (2, 5)
 
     This model instance can now be used like a usual astropy model.
 
@@ -4805,14 +4823,14 @@ def compose_models_with_units(left, right):
 
     Parameters
     ----------
-    left: `~astropy.modeling.Model`
+    left : `~astropy.modeling.Model`
         The model to the left of the ``|`` operator.
-    right: `~astropy.modeling.Model`
+    right : `~astropy.modeling.Model`
         The model to the right of the ``|`` operator.
 
     Returns
     -------
-    model: `~astropy.modeling.CompoundModel`
+    model : `~astropy.modeling.CompoundModel`
         The composed left ``|`` right, with unit change through ``|`` enabled.
     """
     model = left | right

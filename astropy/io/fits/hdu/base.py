@@ -367,7 +367,7 @@ class _BaseHDU:
     def writeto(self, name, output_verify="exception", overwrite=False, checksum=False):
         """
         Write the HDU to a new file. This is a convenience method to
-        provide a user easier output interface if only one HDU needs
+        provide a user friendly output interface if only one HDU needs
         to be written to a file.
 
         Parameters
@@ -1379,12 +1379,17 @@ class _ValidHDU(_BaseHDU, _Verify):
 
     def _get_timestamp(self):
         """
-        Return the current timestamp in ISO 8601 format, with microseconds
-        stripped off.
+        Return the current UTC timestamp in ISO 8601 format, with no timezone
+        specification, as required by the FITS standard. The represented
+        precision is integer seconds.
 
         Ex.: 2007-05-30T19:05:11
         """
-        return datetime.datetime.now().isoformat()[:19]
+        return (
+            datetime.datetime.now(datetime.UTC)
+            .isoformat(timespec="seconds")
+            .replace("+00:00", "")
+        )
 
     def _calculate_datasum(self):
         """
@@ -1543,9 +1548,8 @@ class ExtensionHDU(_ValidHDU):
 
     def writeto(self, name, output_verify="exception", overwrite=False, checksum=False):
         """
-        Works similarly to the normal writeto(), but prepends a default
-        `PrimaryHDU` are required by extension HDUs (which cannot stand on
-        their own).
+        Works similarly to :func:`PrimaryHDU.writeto`, but prepends a default
+        `PrimaryHDU` as required by extension HDUs (which cannot be written on their own).
         """
         from .hdulist import HDUList
         from .image import PrimaryHDU

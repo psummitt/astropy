@@ -405,7 +405,7 @@ class LinearLSQFitter(Fitter):
             return False
         return True
 
-    def _add_fitting_uncertainties(self, model, a, n_coeff, x, y, z=None, resids=None):
+    def _add_fitting_uncertainties(self, model, a, n_coeff, x, y, z=None, resids=None):  # ruff: ignore[PLR0917]
         """
         Calculate and parameter covariance matrix and standard deviations
         and set `cov_matrix` and `stds` attributes.
@@ -519,7 +519,7 @@ class LinearLSQFitter(Fitter):
             return xnew, ynew
 
     @fitter_unit_support
-    def __call__(
+    def __call__(  # ruff: ignore[PLR0917]
         self,
         model,
         x,
@@ -1206,7 +1206,7 @@ class _NonLinearLSQFitter(Fitter):
         model.stds = StandardDeviations(cov_matrix, free_param_names)
 
     @staticmethod
-    def _wrap_deriv(params, model, weights, x, y, z=None, fit_param_indices=None):
+    def _wrap_deriv(params, model, weights, x, y, z=None, fit_param_indices=None):  # ruff: ignore[PLR0917]
         """
         Wraps the method calculating the Jacobian of the function to account
         for model constraints.
@@ -1236,17 +1236,19 @@ class _NonLinearLSQFitter(Fitter):
                 else:
                     full_deriv = np.ravel(weights) * full
 
-            pars = [getattr(model, name) for name in model.param_names]
-            fixed = [par.fixed for par in pars]
-            tied = [par.tied for par in pars]
-            tied = list(np.where([par.tied is not False for par in pars], True, tied))
-            fix_and_tie = np.logical_or(fixed, tied)
-            ind = np.logical_not(fix_and_tie)
+            if model.has_tied:
+                # Chain rule: the derivative with respect to a free parameter
+                # also picks up the contribution of every parameter tied to it.
+                param_jac = _free_to_full_param_jacobian(model)
+                residues = np.tensordot(param_jac.T, full_deriv, axes=1)
+            else:
+                ind = np.logical_not(
+                    [getattr(model, name).fixed for name in model.param_names]
+                )
+                residues = full_deriv[np.nonzero(ind)]
 
             if not model.col_fit_deriv:
-                residues = np.asarray(full_deriv[np.nonzero(ind)]).T
-            else:
-                residues = full_deriv[np.nonzero(ind)]
+                residues = np.asarray(residues).T
 
             return [np.ravel(_) for _ in residues]
         else:
@@ -1282,7 +1284,7 @@ class _NonLinearLSQFitter(Fitter):
                     for _ in weights * np.array(model.fit_deriv(x, y, *params))
                 ]
 
-    def _compute_param_cov(
+    def _compute_param_cov(  # ruff: ignore[PLR0917]
         self, model, y, init_values, cov_x, fitparams, farg, fkwarg, weights=None
     ):
         # now try to compute the true covariance matrix
@@ -1308,7 +1310,7 @@ class _NonLinearLSQFitter(Fitter):
             if self.fit_info["param_cov"] is not None:
                 self._add_fitting_uncertainties(model, self.fit_info["param_cov"])
 
-    def _run_fitter(
+    def _run_fitter(  # ruff: ignore[PLR0917]
         self, model, farg, fkwarg, maxiter, acc, epsilon, estimate_jacobian
     ):
         return None, None, None
@@ -1343,7 +1345,7 @@ class _NonLinearLSQFitter(Fitter):
         )
 
     @fitter_unit_support
-    def __call__(
+    def __call__(  # ruff: ignore[PLR0917]
         self,
         model,
         x,
@@ -1496,7 +1498,7 @@ class LevMarLSQFitter(_NonLinearLSQFitter):
             "param_cov": None,
         }
 
-    def _run_fitter(
+    def _run_fitter(  # ruff: ignore[PLR0917]
         self, model, farg, fkwarg, maxiter, acc, epsilon, estimate_jacobian
     ):
         from scipy import optimize
@@ -1571,7 +1573,7 @@ class _NLLSQFitter(_NonLinearLSQFitter):
         super().__init__(calc_uncertainties, use_min_max_bounds)
         self._method = method
 
-    def _run_fitter(
+    def _run_fitter(  # ruff: ignore[PLR0917]
         self, model, farg, fkwarg, maxiter, acc, epsilon, estimate_jacobian
     ):
         from scipy import optimize
@@ -1702,7 +1704,7 @@ class LMLSQFitter(_NLLSQFitter):
         super().__init__("lm", calc_uncertainties, True)
 
     @fitter_unit_support
-    def __call__(
+    def __call__(  # ruff: ignore[PLR0917]
         self,
         model,
         x,
@@ -1977,9 +1979,11 @@ class JointFitter(Fitter):
             params = model.parameters.tolist()
             joint_params = self.jointparams[model]
             param_metrics = model._param_metrics
+            joints_to_remove = []
             for param_name in joint_params:
                 slice_ = param_metrics[param_name]["slice"]
-                del params[slice_]
+                joints_to_remove.extend(np.arange(slice_.start, slice_.stop))
+            params = np.delete(params, joints_to_remove)
             fparams.extend(params)
         return fparams
 
@@ -2236,6 +2240,58 @@ def fitter_to_model_params_array(
                 model._array_to_parameters()
 
     return parameters
+
+
+def _free_to_full_param_jacobian(model):
+    """
+    Jacobian of the mapping from the free (fitted) parameters to the full
+    model parameter vector, evaluated at the model's current parameters.
+
+    Rows for free parameters form the identity and rows for fixed parameters
+    are zero. Rows for tied parameters are estimated by central differences
+    of the ``tied`` callables, since these are arbitrary functions of the
+    model.
+
+    Returns
+    -------
+    jac : ndarray
+        Array of shape ``(len(model.parameters), n_free)``.
+    """
+    full_params = model.parameters.copy()
+    _, fit_param_indices, _ = model_to_fit_params(model)
+    param_metrics = model._param_metrics
+    free_index = np.concatenate(
+        [
+            np.arange(full_params.size)[param_metrics[model.param_names[idx]]["slice"]]
+            for idx in fit_param_indices
+        ]
+    ).astype(int)
+    free_params = full_params[free_index]
+
+    jac = np.zeros((full_params.size, free_params.size))
+    rel_step = np.cbrt(np.finfo(float).eps)
+    try:
+        for k, value in enumerate(free_params):
+            step = rel_step * max(1.0, abs(value))
+            columns = []
+            for sign in (1, -1):
+                perturbed = free_params.copy()
+                perturbed[k] = value + sign * step
+                # Reset so that tied expressions never see values left over
+                # from the previous perturbation.
+                model.parameters = full_params
+                columns.append(
+                    fitter_to_model_params_array(
+                        model, perturbed, False, fit_param_indices=fit_param_indices
+                    )
+                )
+            jac[:, k] = (columns[0] - columns[1]) / (2 * step)
+    finally:
+        model.parameters = full_params
+
+    # Free parameters map onto themselves exactly.
+    jac[free_index] = np.eye(free_params.size)
+    return jac
 
 
 def fitter_to_model_params(model, fps, use_min_max_bounds=True):

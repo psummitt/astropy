@@ -9,15 +9,9 @@ from typing import Self
 import numpy as np
 from numpy._core import umath as np_umath
 
-from astropy.units import (
-    Quantity,
-    Unit,
-    UnitBase,
-    UnitConversionError,
-    UnitsError,
-    UnitTypeError,
-    dimensionless_unscaled,
-)
+from astropy.units.core import Unit, UnitBase, dimensionless_unscaled
+from astropy.units.errors import UnitConversionError, UnitsError, UnitTypeError
+from astropy.units.quantity import Quantity
 from astropy.units.typing import PhysicalTypeID
 
 __all__ = ["FunctionQuantity", "FunctionUnitBase"]
@@ -596,7 +590,7 @@ class FunctionQuantity(Quantity):
     _supported_ufuncs = SUPPORTED_UFUNCS
     _supported_functions = SUPPORTED_FUNCTIONS
 
-    def __new__(
+    def __new__(  # ruff: ignore[PLR0917]
         cls,
         value,
         unit=None,

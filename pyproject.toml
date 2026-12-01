@@ -20,6 +20,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: Implementation :: CPython",
     "Topic :: Scientific/Engineering :: Astronomy",
     "Topic :: Scientific/Engineering :: Physics",
@@ -41,8 +42,11 @@ keywords = [
     "fitting",
     "ascii",
 ]
+# When adding a dependency here, make sure to preserve alphabetical sorting
+# so that cycling a dependency with uv add/uv remove doesn't change their order
 dependencies = [
-    "astropy-iers-data>=0.2026.7.27.0.56.29",
+    "astropy-iers-data>=0.2026.10.19.0.52.1",
+    "configobj>=5.0.9",
     "numpy>=2.0",
     "packaging>=25.0",
     "pyerfa>=2.0.1.3",  # for >=2.0.1.7, adjust structured_units.rst and doctest-requires
@@ -105,7 +109,7 @@ test = [
     "setuptools>=77.0.0",  # can be removed once the astropy.wcs C API tests are removed
     "coverage>=7.2.7",
     "hypothesis>=6.84.0",
-    "pytest>=8.0.1",
+    "pytest>=9.0.0",
     "pytest-astropy-header>=0.2.2",
     "pytest-cov>=2.3.1",
     "pytest-doctestplus>=1.4.0",
@@ -125,6 +129,8 @@ test_all = [
     "skyfield>=1.42.0",
     "sgp4>=2.23",
     "array-api-strict>=1.0",
+    "narwhals[dask]>=1.42.0", # keep in sync with dependency-groups.dataframe
+    "ncompress>=1.0.0",
 
     # 0.2.2 works on *some* platforms we support, though not all
     # 1.0.0 would be a more universal lower bound, but it also
@@ -176,7 +182,9 @@ requires = ["setuptools>=77.0.0",
             "cython>=3.0.0, <4",
             "numpy>=2.0.0, <3",
             "extension-helpers>=1.4,<2",
-            "pyerfa>=2.0.1.3"]
+            "pyerfa>=2.0.1.3",
+            "configobj>=5.0.9",
+]
 build-backend = "setuptools.build_meta"
 
 [dependency-groups]
@@ -185,6 +193,7 @@ build-backend = "setuptools.build_meta"
 dataframe = [
     # keep in sync with project.optional-dependencies.recommended
     # and project.optional-dependencies.all
+    # and project.optional-dependencies.test_all
     # and project.optional-dependencies.typing
     "astropy[pandas]",
     "narwhals>=1.42.0",
@@ -248,8 +257,8 @@ namespaces = true
 [tool.setuptools_scm]
 version_file = "astropy/_version.py"
 
-[tool.pytest.ini_options]
-minversion = "8.0"
+[tool.pytest]
+minversion = "9.0"
 testpaths = [
     "astropy",
     "docs",
@@ -265,22 +274,19 @@ astropy_header = true
 doctest_plus = "enabled"
 text_file_format = "rst"
 remote_data_strict = true
+strict_config = true
+strict_markers = true
+strict_xfail = true
 addopts = [
-    # keep in sync with tox.ini (oldestdeps's PYTEST_ADDOPTS)
     "--doctest-rst",
-    "--strict-config",
-    "--strict-markers",
     "-p no:legacypath",
 ]
 log_cli_level = "info"
 log_level = "INFO"
-xfail_strict = true
 filterwarnings = [
     "error",
     # https://github.com/astropy/astropy/issues/18126
     "ignore:'_UnionGenericAlias' is deprecated and slated for removal in Python 3.17:DeprecationWarning", # not PYTHON_LT_3_14
-    # Weird warning from the vectorized do_format in Angle.to_string. low numpy/python?
-    "ignore:invalid value encountered in do_format:RuntimeWarning",
     # Remove this when we delete samp subpackage
     "ignore:astropy\\.samp was deprecated:astropy.utils.exceptions.AstropyDeprecationWarning",
     # https://github.com/astropy/astropy/issues/20164
@@ -319,10 +325,11 @@ markers = [
 [tool.cibuildwheel]
 # We disable testing for the following wheels:
 # - MuslLinux (tests hang non-deterministically)
-test-skip = "*-musllinux_x86_64"
+test-skip = ["*-musllinux_x86_64"]
 enable = ["cpython-prerelease"]
 skip = [
     "cp*t-*",  # https://github.com/astropy/astropy/issues/16916
+    "cp315-pyodide_wasm32",   # numpy has no pyodide wheels for 3.15 yet
 ]
 environment-pass = ["EXTENSION_HELPERS_PY_LIMITED_API"]
 
@@ -397,7 +404,6 @@ lint.extend-select = [
     "C4",    # flake8-comprehensions
     "C90",   # mccabe
     "COM",   # flake8-commas
-    # "CPY",   # flake8-copyright  # TODO: enable when out of preview
     "D",     # pydocstyle
     "DJ",    # flake8-django
     # "DOC",   # pydocstyle  # TODO: enable when out of preview
@@ -537,6 +543,7 @@ exclude = [
     "B018",  # UselessExpression
     "D",  # pydocstyle
     "S101",  # Use of assert detected
+    "PLR0917", # too-many-positional-arguments, not relevant for pytest fixtures
 ]
 ".pyinstaller/*.py" = ["INP001"]  # Not a package.
 "conftest.py" = ["INP001"]  # Part of configuration, not a package.
@@ -705,14 +712,8 @@ ignore = [
         name = "astropy.wcs"
         path = "wcs"
 
-[tool.gilesbot]
-    [tool.gilesbot.circleci_artifacts]
-        enabled = true
-
-    [tool.gilesbot.pull_requests]
-        enabled = true
-
-    [tool.gilesbot.towncrier_changelog]
+[tool.changelog-bot]
+    [tool.changelog-bot.towncrier_changelog]
         enabled = true
         verify_pr_number = true
         changelog_skip_label = "no-changelog-entry-needed"
@@ -721,14 +722,21 @@ ignore = [
         type_incorrect_long = "The changelog file you added is not one of the allowed types. Please use one of the types described in the changelog [README](https://github.com/astropy/astropy/blob/main/docs/changes/README.rst)"
         number_incorrect_long = "The number in the changelog file you added does not match the number of this pull request. Please rename the file."
 
-    [tool.gilesbot.circleci_artifacts.py312-test-image-mpl380]
-        url = ".tmp/py312-test-image-mpl380/results/fig_comparison.html"
-        message = "Click details to see the figure test comparisons, for py312-test-image-mpl380."
+[tool.gilesbot]
+    [tool.gilesbot.circleci_artifacts]
+        enabled = true
+
+    [tool.gilesbot.pull_requests]
+        enabled = true
+
+    [tool.gilesbot.circleci_artifacts.py312-test-image-mpl380-cov]
+        url = "results/fig_comparison.html"
+        message = "Click details to see the figure test comparisons, for py312-test-image-mpl380-cov."
         report_on_fail = true
 
-    [tool.gilesbot.circleci_artifacts.py312-test-image-mpldev]
-        url = ".tmp/py312-test-image-mpldev/results/fig_comparison.html"
-        message = "Click details to see the figure test comparisons for py312-test-image-mpldev."
+    [tool.gilesbot.circleci_artifacts.py312-test-image-mpldev-cov]
+        url = "results/fig_comparison.html"
+        message = "Click details to see the figure test comparisons for py312-test-image-mpldev-cov."
         report_on_fail = true
 
 [tool.codespell]
@@ -802,6 +810,13 @@ exclude = [  # Don't report on objects that match any of these regex
     # references that do not resolve in the astropy documentation; the
     # parameters are documented in the class docstring
     '\.WCSAxes\.__init__$',
+    # Distribution documents its parameters in the class docstring, but takes
+    # them in __new__ rather than __init__, and the numpydoc pre-commit hook
+    # only reads signatures from __init__, so it reports "samples" as unknown.
+    '^core\.Distribution$',
+    # The statistics methods take the same arguments as the numpy functions
+    # they wrap, and refer to those for documentation
+    '^core\.Distribution\.pdf_(mean|std|var)$',
 ]
 exclude_files = [ # don't process filepaths that match these regex
     '^astropy/.*/setup_package.py',
@@ -812,7 +827,6 @@ exclude_files = [ # don't process filepaths that match these regex
     '^astropy/constants/.*',
     '^astropy/convolution/.*',
     '^astropy/coordinates/.*',
-    '^astropy/cosmology/.*',
     '^astropy/extern/.*',
     '^astropy/io/ascii/.*',
     '^astropy/io/fits/.*',
@@ -827,12 +841,10 @@ exclude_files = [ # don't process filepaths that match these regex
     '^astropy/table/.*',
     '^astropy/tests/.*',
     '^astropy/time/.*',
-    '^astropy/timeseries/.*',
-    '^astropy/uncertainty/.*',
+    '^astropy/uncertainty/function_helpers\.py$',  # private helpers
     '^astropy/units/.*',
     '^astropy/utils/.*',
     '^astropy/visualization/(?!wcsaxes/).*',  # i.e., validate wcsaxes
-    '^astropy/wcs/.*',
     '^docs/.*',
     '^scripts/.*',
 ]
@@ -841,10 +853,11 @@ exclude_files = [ # don't process filepaths that match these regex
 preview-features = [
     "index-exclude-newer",
 ]
-# ensure that uv resolves envs that are compatible with macOS arm64,
+# ensure that uv resolves envs that are compatible with envs used in development
 # even in drastic conditions like --resolution=lowest[-direct],
 # taking into account tool.uv.no-build-package
 required-environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
     "sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
 
@@ -871,7 +884,10 @@ no-build-package = [
     "numpy",
     "pandas",
     "polars",
-    "pyyaml",
+    # temporarily allowing source installs for pyyaml
+    # see https://github.com/OpenAstronomy/github-actions-workflows/issues/436
+    # see https://github.com/astropy/astropy/issues/20715
+    # "pyyaml",
     "requests",
     "scipy",
     "sgp4",
@@ -1019,7 +1035,11 @@ url = "https://pypi.org/simple"
 # exclude packages published less than a week ago (ISO 8601)
 exclude-newer = "P7D"
 # always allow arbitrarily new versions of astropy-iers-data
-exclude-newer-package = { "astropy-iers-data" = false }
+exclude-newer-package.astropy-iers-data = false
+# eMudhra "we have a problem" was here
+exclude-newer-package.certifi = false
+exclude-newer-package.pip = false # bundles certifi
+exclude-newer-package.virtualenv = false # bundles pip (hence, bundles certifi)
 
 [[tool.uv.index]]
 name = "sp-nightlies"
@@ -1034,3 +1054,25 @@ url = "https://pypi.anaconda.org/liberfa/simple"
 exclude-newer = false
 # cache metadata for up to 10min (600s), and packages for 12h (43200s)
 cache-control = { api = "max-age=600", files = "max-age=43200, immutable" }
+
+[tool.mypy]
+follow_imports = "silent"
+packages = [
+    "astropy.config",
+    "astropy.coordinates.sites",
+    "astropy.cosmology",  # See `exclude` for skipped modules
+]
+# Mypy searches these regexes in paths relative to the working directory, so
+# they must not start with `/`: the path is `astropy/...` from the repository
+# root, but `../../.tox/<...>/astropy/<...>` under tox.
+exclude = [
+    "astropy/config/_tempfile_shim.py", # backport module
+    # Private `astropy.cosmology`, not type checked yet.
+    "astropy/cosmology/_src/",
+    # Tests are out of scope for now. `test_scalar_inv_efuncs.py` additionally
+    # imports a Cython extension module, which has no stubs for Mypy to read.
+    "astropy/cosmology/tests/",
+    # A directory of `.ecsv` files with no `__init__.py`, which Mypy would
+    # otherwise pick up as an implicit namespace package.
+    "astropy/cosmology/data/",
+]

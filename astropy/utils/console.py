@@ -197,7 +197,7 @@ def color_print(*args, end="\n", **kwargs):
 
     Parameters
     ----------
-    positional args : str
+    *args : str
         The positional arguments come in pairs (*msg*, *color*), where
         *msg* is the string to display and *color* is the color to
         display it in.
@@ -542,7 +542,7 @@ class ProgressBar:
         pass
 
     @classmethod
-    def map(
+    def map(  # ruff: ignore[PLR0917]
         cls,
         function,
         items,
@@ -623,7 +623,7 @@ class ProgressBar:
         return results
 
     @classmethod
-    def map_unordered(
+    def map_unordered(  # ruff: ignore[PLR0917]
         cls,
         function,
         items,

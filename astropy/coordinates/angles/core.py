@@ -232,7 +232,7 @@ class Angle(SpecificTypeQuantity):
             np.sign(self.degree), *formats._decimal_to_sexagesimal(np.abs(self.degree))
         )
 
-    def to_string(
+    def to_string(  # ruff: ignore[PLR0917]
         self,
         unit=None,
         decimal: bool = False,
@@ -383,7 +383,13 @@ class Angle(SpecificTypeQuantity):
             return f"${s}$" if format == "latex" else s
 
         format_ufunc = np.vectorize(do_format, otypes=["U"])
-        result = format_ufunc(self.to_value(unit))
+        # A vectorized function warns about floating-point flags that the Python
+        # formatting code leaves set, which some Python builds do even though
+        # nothing is wrong.  See the following
+        # https://github.com/astropy/astropy/issues/18989
+        # https://github.com/numpy/numpy/issues/27760
+        with np.errstate(invalid="ignore"):
+            result = format_ufunc(self.to_value(unit))
         return result if result.ndim else result[()]
 
     def _wrap_at(self, wrap_angle):
@@ -402,8 +408,6 @@ class Angle(SpecificTypeQuantity):
         wrap_angle_floor = wrap_angle - a360
         # Do the wrapping, but only if any angles need to be wrapped
         #
-        # Catch any invalid warnings from the floor division.
-
         # See if any wrapping is necessary and return early otherwise.
         # It is useful to avoid this since the array may be read-only
         # (e.g. due to broadcasting).
@@ -414,7 +418,9 @@ class Angle(SpecificTypeQuantity):
         if not out_of_range.any():
             return
 
-        wraps = (self_angle - wrap_angle_floor) // a360
+        # Catch any invalid warnings from the floor division.
+        with np.errstate(invalid="ignore"):
+            wraps = (self_angle - wrap_angle_floor) // a360
 
         self_angle -= wraps * a360
         # Rounding errors can cause problems.

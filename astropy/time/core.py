@@ -7,10 +7,8 @@ astronomy.
 """
 
 import copy
-import enum
 import operator
 import os
-import threading
 from collections import defaultdict
 from datetime import UTC, date, datetime
 from itertools import pairwise
@@ -146,16 +144,6 @@ SIDEREAL_TIME_MODELS = {
         "IAU1994": {"function": erfa.gst94, "scales": ("ut1",), "include_tio": False},
     },
 }
-
-
-class _LeapSecondsCheck(enum.Enum):
-    NOT_STARTED = 0  # No thread has reached the check
-    RUNNING = 1  # A thread is running update_leap_seconds (_LEAP_SECONDS_LOCK is held)
-    DONE = 2  # update_leap_seconds has completed
-
-
-_LEAP_SECONDS_CHECK = _LeapSecondsCheck.NOT_STARTED
-_LEAP_SECONDS_LOCK = threading.RLock()
 
 
 def _compress_array_dims(arr):
@@ -512,7 +500,7 @@ class TimeBase(MaskableShapedLikeNDArray):
         state.pop("cache", None)
         return state
 
-    def _init_from_vals(
+    def _init_from_vals(  # ruff: ignore[PLR0917]
         self,
         val,
         val2,
@@ -555,9 +543,13 @@ class TimeBase(MaskableShapedLikeNDArray):
                 )
 
         # If either of the input val, val2 are masked arrays then
-        # find the masked elements and fill them.
+        # find the masked elements and fill them.  ``get_data_and_mask`` gives a
+        # mask of `None` if and only if the input was not masked, so this tells
+        # us whether masking is in play at all, independently of whether any
+        # element is actually masked.
         data1, mask1 = get_data_and_mask(val)
         data2, mask2 = get_data_and_mask(val2)
+        masked_input = mask1 is not None or mask2 is not None
         mask = combine_masks([mask1, mask2])
 
         # Parse / convert input values into internal jd1, jd2 based on format
@@ -573,10 +565,12 @@ class TimeBase(MaskableShapedLikeNDArray):
             self._location = self._time._location
             del self._time._location
 
-        # If any inputs were masked then mask both jd1 and jd2 accordingly,
-        # using a shared mask.  From above, ``mask`` must be either Python
-        # bool False or an bool ndarray with the correct shape.
-        if mask is not False and np.any(mask):
+        # If any input was masked then mask both jd1 and jd2 accordingly, using a
+        # shared mask.  Note that we deliberately do not check whether any element
+        # is actually masked: masked input always gives masked output, so that the
+        # "maskedness" of the input is preserved.  From above, ``mask`` is either
+        # a bool scalar or a bool array broadcastable to the jd1/jd2 shape.
+        if masked_input:
             # Ensure that if the class is already masked, we do not lose it.
             self._time.jd1 = Masked(self._time.jd1, copy=False)
             self._time.jd1.mask |= mask
@@ -585,7 +579,7 @@ class TimeBase(MaskableShapedLikeNDArray):
                 self._time.jd2, mask=self._time.jd1.mask, copy=False
             )
 
-    def _get_time_fmt(
+    def _get_time_fmt(  # ruff: ignore[PLR0917]
         self, val, val2, format, scale, precision, in_subfmt, out_subfmt, mask
     ):
         """
@@ -795,11 +789,6 @@ class TimeBase(MaskableShapedLikeNDArray):
             raise ValueError(
                 f"Scale {scale!r} is not in the allowed scales {sorted(self.SCALES)}"
             )
-
-        if scale == "utc" or self.scale == "utc":
-            # If doing a transform involving UTC then check that the leap
-            # seconds table is up to date.
-            _check_leapsec()
 
         # Determine the chain of scale transformations to get from the current
         # scale to the new scale.  MULTI_HOPS contains a dict of all
@@ -1334,6 +1323,9 @@ class TimeBase(MaskableShapedLikeNDArray):
             Time format of the replica.
         copy : bool, optional
             Return a true copy instead of using references where possible.
+        cls : type, optional
+            Class of the replica.  If `None` (default), the class of this
+            object is used.
 
         Returns
         -------
@@ -1938,7 +1930,7 @@ class Time(TimeBase):
     out_subfmt : str, optional
         Unix glob to select subformat for outputting times
     location : `~astropy.coordinates.EarthLocation` or tuple, optional
-        If given as an tuple, it should be able to initialize an
+        If given as a tuple, it should be able to initialize an
         an EarthLocation instance, i.e., either contain 3 items with units of
         length for geocentric coordinates, or contain a longitude, latitude,
         and an optional height for geodetic coordinates.
@@ -1955,7 +1947,7 @@ class Time(TimeBase):
     FORMATS = TIME_FORMATS
     """Dict of time formats"""
 
-    def __new__(
+    def __new__(  # ruff: ignore[PLR0917]
         cls,
         val,
         val2=None,
@@ -1974,7 +1966,7 @@ class Time(TimeBase):
 
         return self
 
-    def __init__(
+    def __init__(  # ruff: ignore[PLR0917]
         self,
         val,
         val2=None,
@@ -2553,7 +2545,7 @@ class Time(TimeBase):
         Get ERFA DUT arg = UT1 - UTC.  This getter takes optional jd1 and
         jd2 args because it gets called that way when converting time scales.
         If delta_ut1_utc is not yet set, this will interpolate them from the
-        the IERS table.
+        IERS table.
         """
         # Sec. 4.3.1: the arg DUT is the quantity delta_UT1 = UT1 - UTC in
         # seconds. It is obtained from tables published by the IERS.
@@ -2911,7 +2903,7 @@ class TimeDelta(TimeBase):
 
     info = TimeDeltaInfo()
 
-    def __new__(
+    def __new__(  # ruff: ignore[PLR0917]
         cls,
         val,
         val2=None,
@@ -3390,25 +3382,12 @@ class OperandTypeError(TypeError):
         )
 
 
-def _check_leapsec():
-    global _LEAP_SECONDS_CHECK
-    if _LEAP_SECONDS_CHECK != _LeapSecondsCheck.DONE:
-        with _LEAP_SECONDS_LOCK:
-            # There are three ways we can get here:
-            # 1. First call (NOT_STARTED).
-            # 2. Re-entrant call (RUNNING). We skip the initialisation
-            #    and don't worry about leap second errors.
-            # 3. Another thread which raced with the first call
-            #    (RUNNING). The first thread has relinquished the
-            #    lock to us, so initialization is complete.
-            if _LEAP_SECONDS_CHECK == _LeapSecondsCheck.NOT_STARTED:
-                _LEAP_SECONDS_CHECK = _LeapSecondsCheck.RUNNING
-                update_leap_seconds()
-                _LEAP_SECONDS_CHECK = _LeapSecondsCheck.DONE
-
-
 def update_leap_seconds(files=None):
     """If the current ERFA leap second table is out of date, try to update it.
+
+    Leap seconds have been discontinued and the table built into ERFA already
+    includes the last one (2017 January 1), so this is not normally needed,
+    and `~astropy.time.Time` no longer calls it automatically.
 
     Uses `astropy.utils.iers.LeapSeconds.auto_open` to try to find an
     up-to-date table.  See that routine for the definition of "out of date".

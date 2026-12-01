@@ -15,6 +15,7 @@ from astropy.utils.exceptions import AstropyUserWarning
 
 from ._codecs import PLIO1, Gzip1, Gzip2, HCompress1, NoCompress, Rice1
 from ._quantization import DITHER_METHODS, QuantizationFailedException, Quantize
+from .settings import DEFAULT_GZIP_LEVEL
 from .utils import _data_shape, _iter_array_tiles, _tile_shape
 
 ALGORITHMS = {
@@ -74,9 +75,7 @@ def _header_to_settings(header):
     """
     settings = {}
     compression_type = header["ZCMPTYPE"]
-    if compression_type == "GZIP_2":
-        settings["itemsize"] = abs(header["ZBITPIX"]) // 8
-    elif compression_type in ("RICE_1", "RICE_ONE"):
+    if compression_type in ("RICE_1", "RICE_ONE"):
         settings["blocksize"] = _get_compression_setting(header, "BLOCKSIZE", 32)
         settings["bytepix"] = _get_compression_setting(header, "BYTEPIX", 4)
     elif compression_type == "HCOMPRESS_1":
@@ -91,9 +90,12 @@ def _update_tile_settings(settings, compression_type, actual_tile_shape):
     """
     Update the settings with tile-specific settings
     """
-    if compression_type in ("PLIO_1", "RICE_1", "RICE_ONE"):
+    if compression_type in ("PLIO_1", "RICE_1", "RICE_ONE", "GZIP_2"):
         # We have to calculate the tilesize from the shape of the tile not the
-        # header, so that it's correct for edge tiles etc.
+        # header, so that it's correct for edge tiles etc. For GZIP_2 the
+        # tile size is used to infer the number of bytes per value, which is
+        # not always given by ZBITPIX (quantized floating-point data are
+        # stored as 32-bit integers).
         settings["tilesize"] = prod(actual_tile_shape)
     elif compression_type == "HCOMPRESS_1":
         # HCOMPRESS requires 2D tiles, so to find the shape of the 2D tile we
@@ -310,6 +312,8 @@ def decompress_image_data_section(
         The header of the compressed binary table
     bintable : `~astropy.io.fits.BinTableHDU`
         The binary table HDU, used to access the raw heap data
+    image_header : `~astropy.io.fits.Header`
+        The header of the decompressed image, used to look up ``BLANK``
     first_tile_index : iterable
         The indices of the first tile to decompress along each dimension
     last_tile_index : iterable
@@ -460,13 +464,6 @@ def decompress_image_data_section(
                 heap_cache=heap_cache,
             )
 
-            if compression_type == "GZIP_2":
-                # Decompress with GZIP_1 just to find the total number of
-                # elements in the uncompressed data.
-                # TODO: find a way to avoid doing this for all tiles
-                tile_data = np.asarray(_decompress_tile(cdata, algorithm="GZIP_1"))
-                settings["itemsize"] = tile_data.size // int(prod(actual_tile_shape))
-
             tile_buffer = _decompress_tile(
                 cdata, algorithm=compression_type, **settings
             )
@@ -515,6 +512,7 @@ def compress_image_data(
     compression_type,
     compressed_header,
     compressed_coldefs,
+    gzip_level=DEFAULT_GZIP_LEVEL,
 ):
     """
     Compress the data in a `~astropy.io.fits.CompImageHDU`.
@@ -528,6 +526,8 @@ def compress_image_data(
         The image data to compress
     compression_type : str
         The compression algorithm
+    gzip_level : int
+        The gzip compression level (0-9)
     compressed_header : `~astropy.io.fits.Header`
         The header of the compressed binary table
     compressed_coldefs : `~astropy.io.fits.ColDefs`
@@ -692,8 +692,12 @@ def compress_image_data(
             gzip_fallback.append(False)
 
         if gzip_fallback[-1]:
-            cbytes = _compress_tile(tile_data, algorithm="GZIP_1")
+            cbytes = _compress_tile(
+                tile_data, algorithm="GZIP_1", gzip_level=gzip_level
+            )
         else:
+            if compression_type in ("GZIP_1", "GZIP_2"):
+                settings["gzip_level"] = gzip_level
             cbytes = _compress_tile(tile_data, algorithm=compression_type, **settings)
         compressed_bytes.append(cbytes)
 

@@ -88,7 +88,7 @@ class _ZAtValueKWArgs(TypedDict):  # noqa: PYI049
     """Print diagnostic output from solver."""
 
 
-def _z_at_scalar_value(
+def _z_at_scalar_value(  # ruff: ignore[PLR0917]  # numpydoc ignore=PR01
     func,
     fval: float | FArray | Quantity,
     zmin: float | FArray | Quantity = 1e-8,
@@ -194,7 +194,7 @@ def _z_at_scalar_value(
     return res.x
 
 
-def z_at_value(
+def z_at_value(  # ruff: ignore[PLR0917]
     func,
     fval,
     zmin: ArrayLike = 1e-8,
@@ -279,14 +279,6 @@ def z_at_value(
         The redshift ``z`` satisfying ``zmin < z < zmax`` and ``func(z) =
         fval`` within ``ztol``. Has units of cosmological redshift.
 
-    Warns
-    -----
-    :class:`~astropy.utils.exceptions.AstropyUserWarning`
-        If ``fval`` is not bracketed by ``func(zmin)=fval(zmin)`` and
-        ``func(zmax)=fval(zmax)``.
-
-        If the solver was not successful.
-
     Raises
     ------
     :class:`astropy.cosmology.CosmologyError`
@@ -297,6 +289,14 @@ def z_at_value(
         If ``bracket`` is not an object array. 2 (or 3) element sequences will
         be turned into object arrays, so this error should only occur if a
         non-object array is used for ``bracket``.
+
+    Warns
+    -----
+    :class:`~astropy.utils.exceptions.AstropyUserWarning`
+        If ``fval`` is not bracketed by ``func(zmin)=fval(zmin)`` and
+        ``func(zmax)=fval(zmax)``.
+
+        If the solver was not successful.
 
     Notes
     -----
@@ -417,7 +417,7 @@ def z_at_value(
     ...            zmin=[0, 2.5], zmax=[2, 4])            # doctest: +FLOAT_CMP
     <Quantity [0.68127747, 3.79149062] redshift>
 
-    The ``bracket`` argument can likewise be be an array. However, since
+    The ``bracket`` argument can likewise be an array. However, since
     bracket must already be a sequence (or None), it MUST be given as an
     object `numpy.ndarray`. Importantly, the depth of the array must be such
     that each bracket subsequence is an object. Errors or unexpected results

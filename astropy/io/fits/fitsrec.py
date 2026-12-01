@@ -63,6 +63,13 @@ class FITS_record:
         end : int, optional
             The ending column in the row associated with this object.
             Used for subsetting the columns of the `FITS_rec` object.
+        step : int, optional
+            The step between columns in the row associated with this object.
+        base : `FITS_record`, optional
+            The record this one is a view of, if it was created by slicing
+            another `FITS_record`.
+        **kwargs
+            Ignored.
         """
         self.array = input
         self.row = row
@@ -328,6 +335,18 @@ class FITS_rec(np.recarray):
             If `True`, will fill all cells with zeros or blanks.  If
             `False`, copy the data from input, undefined cells will still
             be filled with zeros/blanks.
+
+        character_as_bytes : bool
+            Whether to return bytes for string columns. By default this is
+            `False` and (unicode) strings are returned, but for large tables
+            this may use up a lot of memory.
+
+        logical_as_bytes : bool
+            Whether to return raw bytes for logical columns. By default this is
+            `False` and boolean values are returned. When `True`, columns with
+            format ``L`` are returned as single-byte string arrays (dtype
+            ``|S1``) whose elements are ``b'T'`` for True, ``b'F'`` for False,
+            and ``b'\x00'`` for undefined (NULL).
         """
         if not isinstance(columns, ColDefs):
             columns = ColDefs(columns)
@@ -943,8 +962,12 @@ class FITS_rec(np.recarray):
                 dt = np.dtype(recformat.dtype)
                 arr_len = count * dt.itemsize
                 dummy[idx] = raw_data[offset : offset + arr_len].view(dt)
-                if column.dim and len(vla_shape) > 1:
-                    # The VLA is reshaped consistently with TDIM instructions
+                if column.dim and len(vla_shape) > 1 and count > 0:
+                    # The VLA is reshaped consistently with TDIM instructions.
+                    # Empty entries (count == 0) are skipped: per the FITS
+                    # standard the TDIMn keyword is not applicable when the VLA
+                    # descriptor has a size of zero, so such entries keep their
+                    # natural ``(0,)`` shape instead of being reshaped.
                     if vla_shape[0] == 1:
                         dummy[idx] = dummy[idx].reshape(1, len(dummy[idx]))
                     else:

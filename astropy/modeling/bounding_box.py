@@ -441,7 +441,7 @@ class _BoundingDomain(abc.ABC):
         if with_units:
             return getattr(valid_outputs, "unit", None)
 
-    def _evaluate_model(
+    def _evaluate_model(  # ruff: ignore[PLR0917]
         self,
         evaluate: Callable,
         valid_inputs,
@@ -787,9 +787,14 @@ class ModelBoundingBox(_BoundingDomain):
             The model for which this will be a bounding_box
         bounding_box : dict, tuple
             A possible representation of the bounding box
+        ignored : list, optional
+            A list of the inputs (by name or index) which will be ignored by
+            the bounding box.
         order : optional, str
             The order that a tuple representation will be assumed to be
                 Default: 'C'
+        **kwargs
+            Ignored.
         """
         if isinstance(bounding_box, ModelBoundingBox):
             order = bounding_box.order
@@ -1334,7 +1339,7 @@ class CompoundBoundingBox(_BoundingDomain):
         bounding_boxes.
     """
 
-    def __init__(
+    def __init__(  # ruff: ignore[PLR0917]
         self,
         bounding_boxes: dict[Any, ModelBoundingBox],
         model,
@@ -1442,7 +1447,7 @@ class CompoundBoundingBox(_BoundingDomain):
             return False
 
     @classmethod
-    def validate(
+    def validate(  # ruff: ignore[PLR0917]
         cls,
         model,
         bounding_box: dict,
@@ -1466,9 +1471,14 @@ class CompoundBoundingBox(_BoundingDomain):
             Description of the selector arguments
         create_selector : optional, callable
             Method for generating new selectors
+        ignored : list, optional
+            A list of the inputs (by name or index) which will be ignored by
+            the bounding box.
         order : optional, str
             The order that a tuple representation will be assumed to be
                 Default: 'C'
+        **kwarg
+            Ignored.
         """
         if isinstance(bounding_box, CompoundBoundingBox):
             if selector_args is None:

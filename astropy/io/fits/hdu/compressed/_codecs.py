@@ -2,6 +2,7 @@
 This module contains the FITS compression algorithms in numcodecs style Codecs.
 """
 
+import sys
 from gzip import compress as gzip_compress
 from gzip import decompress as gzip_decompress
 
@@ -15,6 +16,8 @@ from astropy.io.fits.hdu.compressed._compression import (
     decompress_plio_1_c,
     decompress_rice_1_c,
 )
+
+from .settings import DEFAULT_GZIP_LEVEL
 
 # If numcodecs is installed, we use Codec as a base class for the codecs below
 # so that they can optionally be used as codecs in any package relying on
@@ -105,6 +108,10 @@ class Gzip1(Codec):
 
     codec_id = "FITS_GZIP1"
 
+    def __init__(self, *, gzip_level: int = DEFAULT_GZIP_LEVEL):
+        super().__init__()
+        self.gzip_level = gzip_level
+
     def decode(self, buf):
         """
         Decompress buffer using the GZIP_1 algorithm.
@@ -119,9 +126,9 @@ class Gzip1(Codec):
         buf : np.ndarray
             The decompressed buffer.
         """
-        # In principle we should be able to not have .tobytes() here and avoid
-        # the copy but this does not work correctly in Python 3.11.
-        cbytes = np.frombuffer(buf, dtype=np.uint8).tobytes()
+        cbytes = np.frombuffer(buf, dtype=np.uint8)
+        if sys.version_info < (3, 13):
+            cbytes = cbytes.tobytes()
         dbytes = gzip_decompress(cbytes)
         return np.frombuffer(dbytes, dtype=np.uint8)
 
@@ -131,7 +138,7 @@ class Gzip1(Codec):
 
         Parameters
         ----------
-        buf _like
+        buf : bytes or array_like
             The buffer to compress.
 
         Returns
@@ -140,10 +147,12 @@ class Gzip1(Codec):
             The compressed bytes.
         """
         # Data bytes should be stored as big endian in files
-        # In principle we should be able to not have .tobytes() here and avoid
-        # the copy but this does not work correctly in Python 3.11.
-        dbytes = _as_big_endian_array(buf).tobytes()
-        return gzip_compress(dbytes)
+        be_arr = _as_big_endian_array(buf)
+        if sys.version_info >= (3, 13):
+            dbytes = np.ascontiguousarray(be_arr)
+        else:
+            dbytes = be_arr.tobytes()
+        return gzip_compress(dbytes, compresslevel=self.gzip_level)
 
 
 class Gzip2(Codec):
@@ -174,15 +183,34 @@ class Gzip2(Codec):
     Parameters
     ----------
     itemsize
-        The number of buffer per value (e.g. 2 for a 16-bit integer)
+        The number of bytes per value (e.g. 2 for a 16-bit integer). If not
+        given, ``tilesize`` must be given and the number of bytes per value is
+        inferred from the size of the decompressed buffer when decoding.
+    tilesize
+        The number of values in the buffer. This is used to infer the number
+        of bytes per value when ``itemsize`` is not given, which is needed
+        when the stored data type is not known in advance (e.g. quantized
+        floating-point data are stored as 32-bit integers).
+    gzip_level
+        The gzip compression level to use when encoding.
 
     """
 
     codec_id = "FITS_GZIP2"
 
-    def __init__(self, *, itemsize: int):
+    def __init__(
+        self,
+        *,
+        itemsize: int | None = None,
+        tilesize: int | None = None,
+        gzip_level: int = DEFAULT_GZIP_LEVEL,
+    ):
         super().__init__()
+        if itemsize is None and tilesize is None:
+            raise ValueError("Either itemsize or tilesize must be given")
         self.itemsize = itemsize
+        self.tilesize = tilesize
+        self.gzip_level = gzip_level
 
     def decode(self, buf):
         """
@@ -199,10 +227,14 @@ class Gzip2(Codec):
             The decompressed buffer.
         """
         cbytes = np.frombuffer(buf, dtype=np.uint8).tobytes()
-        # Start off by unshuffling buffer
         unshuffled_buffer = gzip_decompress(cbytes)
+        if self.itemsize is None:
+            itemsize = len(unshuffled_buffer) // self.tilesize
+        else:
+            itemsize = self.itemsize
+        # Reverse the byte shuffling
         array = np.frombuffer(unshuffled_buffer, dtype=np.uint8)
-        return array.reshape((self.itemsize, -1)).T.ravel()
+        return array.reshape((itemsize, -1)).T.ravel()
 
     def encode(self, buf):
         """
@@ -224,7 +256,7 @@ class Gzip2(Codec):
         itemsize = array.dtype.itemsize
         array = array.view(np.uint8)
         shuffled_buffer = array.reshape((-1, itemsize)).T.ravel().tobytes()
-        return gzip_compress(shuffled_buffer)
+        return gzip_compress(shuffled_buffer, compresslevel=self.gzip_level)
 
 
 class Rice1(Codec):
@@ -363,7 +395,7 @@ class HCompress1(Codec):
     """
     The FITS HCompress compression and decompression algorithm.
 
-    Hcompress is an the image compression package written by Richard L. White
+    Hcompress is an image compression package written by Richard L. White
     for use at the Space Telescope Science Institute. Hcompress was used to
     compress the STScI Digitized Sky Survey and has also been used to compress
     the preview images in the Hubble Data Archive.

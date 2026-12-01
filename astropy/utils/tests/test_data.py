@@ -19,7 +19,6 @@ import stat
 import sys
 import tempfile
 import urllib.error
-import urllib.parse
 import urllib.request
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -313,6 +312,9 @@ def test_download_with_sources_and_bogus_original(
     # version. I think the bug was that the parallel downloader didn't respect
     # temporary cache settings.
 
+    if sys.platform == "emscripten" and strategy == "parallel":
+        pytest.skip("multiprocessing not supported on emscripten")
+
     # Make a big list of test URLs
     u, c = next(valid_urls)
     # as tuples (URL, right_content, wrong_content)
@@ -353,6 +355,9 @@ def test_download_with_sources_and_bogus_original(
 @pytest.mark.skipif(
     (sys.platform.startswith("win") and CI), reason="flaky cache error on Windows CI"
 )
+@pytest.mark.skipif(
+    sys.platform == "emscripten", reason="threads not supported on emscripten"
+)
 def test_download_file_threaded_many(temp_cache, valid_urls):
     """Hammer download_file with multiple threaded requests.
 
@@ -373,6 +378,9 @@ def test_download_file_threaded_many(temp_cache, valid_urls):
 @pytest.mark.skipif(
     (sys.platform.startswith("win") and CI), reason="flaky cache error on Windows CI"
 )
+@pytest.mark.skipif(
+    sys.platform == "emscripten", reason="threads not supported on emscripten"
+)
 def test_threaded_segfault(valid_urls):
     """Demonstrate urllib's segfault."""
 
@@ -390,6 +398,9 @@ def test_threaded_segfault(valid_urls):
 @pytest.mark.filterwarnings("ignore:unclosed:ResourceWarning")
 @pytest.mark.skipif(
     (sys.platform.startswith("win") and CI), reason="flaky cache error on Windows CI"
+)
+@pytest.mark.skipif(
+    sys.platform == "emscripten", reason="threads not supported on emscripten"
 )
 def test_download_file_threaded_many_partial_success(
     temp_cache, valid_urls, invalid_urls
@@ -684,6 +695,9 @@ def test_download_parallel_from_internet_works(temp_cache):
 
 @pytest.mark.filterwarnings("ignore:unclosed:ResourceWarning")
 @pytest.mark.parametrize("method", [None, "spawn"])
+@pytest.mark.skipif(
+    sys.platform == "emscripten", reason="multiprocessing not supported on emscripten"
+)
 def test_download_parallel_fills_cache(valid_urls, method):
     urls = []
     with paths.temporary_cache_dir_path(namespace="astropy") as tmp_path:
@@ -708,6 +722,9 @@ def test_download_parallel_fills_cache(valid_urls, method):
 
 
 @pytest.mark.filterwarnings("ignore:unclosed:ResourceWarning")
+@pytest.mark.skipif(
+    sys.platform == "emscripten", reason="multiprocessing not supported on emscripten"
+)
 def test_download_parallel_with_empty_sources(valid_urls, temp_cache):
     urls = []
     sources = {}
@@ -724,6 +741,9 @@ def test_download_parallel_with_empty_sources(valid_urls, temp_cache):
 
 
 @pytest.mark.filterwarnings("ignore:unclosed:ResourceWarning")
+@pytest.mark.skipif(
+    sys.platform == "emscripten", reason="multiprocessing not supported on emscripten"
+)
 def test_download_parallel_with_sources_and_bogus_original(
     valid_urls, invalid_urls, temp_cache
 ):
@@ -746,6 +766,9 @@ def test_download_parallel_with_sources_and_bogus_original(
 
 
 @pytest.mark.filterwarnings("ignore:unclosed:ResourceWarning")
+@pytest.mark.skipif(
+    sys.platform == "emscripten", reason="multiprocessing not supported on emscripten"
+)
 def test_download_parallel_many(temp_cache, valid_urls):
     td = list(islice(valid_urls, N_PARALLEL_HAMMER))
 
@@ -756,6 +779,9 @@ def test_download_parallel_many(temp_cache, valid_urls):
 
 
 @pytest.mark.filterwarnings("ignore:unclosed:ResourceWarning")
+@pytest.mark.skipif(
+    sys.platform == "emscripten", reason="multiprocessing not supported on emscripten"
+)
 def test_download_parallel_partial_success(temp_cache, valid_urls, invalid_urls):
     """Check that a partially successful download works.
 
@@ -803,6 +829,9 @@ def test_download_parallel_partial_success_lock_safe(
 
 
 @pytest.mark.filterwarnings("ignore:unclosed:ResourceWarning")
+@pytest.mark.skipif(
+    sys.platform == "emscripten", reason="multiprocessing not supported on emscripten"
+)
 def test_download_parallel_update(temp_cache, tmp_path):
     td = []
     for i in range(N_PARALLEL_HAMMER):
@@ -844,6 +873,9 @@ def test_download_parallel_update(temp_cache, tmp_path):
 @pytest.mark.skipif(
     (sys.platform.startswith("win") and CI), reason="flaky cache error on Windows CI"
 )
+@pytest.mark.skipif(
+    sys.platform == "emscripten", reason="threads not supported on emscripten"
+)
 def test_update_parallel(temp_cache, valid_urls):
     u, c = next(valid_urls)
     u2, c2 = next(valid_urls)
@@ -865,6 +897,9 @@ def test_update_parallel(temp_cache, valid_urls):
 @pytest.mark.filterwarnings("ignore:unclosed:ResourceWarning")
 @pytest.mark.skipif(
     (sys.platform.startswith("win") and CI), reason="flaky cache error on Windows CI"
+)
+@pytest.mark.skipif(
+    sys.platform == "emscripten", reason="threads not supported on emscripten"
 )
 def test_update_parallel_multi(temp_cache, valid_urls):
     u, c = next(valid_urls)
@@ -949,62 +984,6 @@ def test_local_data_obj(filename):
         ) as f:
             f.readline()
             assert f.read().rstrip() == b"CONTENT"
-
-
-@pytest.fixture(
-    params=["invalid.dat.bz2", "invalid.dat.xz", "invalid.dat.gz", "invalid.dat.Z"]
-)
-def bad_compressed(request, tmp_path):
-    # These contents have valid headers for their respective file formats, but
-    # are otherwise malformed and invalid.
-    bz_content = b"BZhinvalid"
-    gz_content = b"\x1f\x8b\x08invalid"
-    xz_content = b"\xfd7zXZ\x00invalid"
-    lzw_content = b"\x1f\x9d\x90invalid"
-
-    datafile = tmp_path / request.param
-    filename = str(datafile)
-
-    if filename.endswith(".bz2"):
-        contents = bz_content
-    elif filename.endswith(".gz"):
-        contents = gz_content
-    elif filename.endswith(".xz"):
-        contents = xz_content
-    elif filename.endswith(".Z"):
-        contents = lzw_content
-    else:
-        contents = "invalid"
-
-    datafile.write_bytes(contents)
-
-    return filename
-
-
-@pytest.mark.filterwarnings("ignore:unclosed:ResourceWarning")
-def test_local_data_obj_invalid(bad_compressed):
-    is_bz2 = bad_compressed.endswith(".bz2")
-    is_xz = bad_compressed.endswith(".xz")
-    is_lzw = bad_compressed.endswith(".Z")
-
-    # Note, since these invalid files are created on the fly in order to avoid
-    # problems with detection by antivirus software
-    # (see https://github.com/astropy/astropy/issues/6520), it is no longer
-    # possible to use ``get_pkg_data_fileobj`` to read the files. Technically,
-    # they're not local anymore: they just live in a temporary directory
-    # created by pytest. However, we can still use get_readable_fileobj for the
-    # test.
-    if (
-        (not HAS_BZ2 and is_bz2)
-        or (not HAS_LZMA and is_xz)
-        or (not HAS_UNCOMPRESSPY and is_lzw)
-    ):
-        with pytest.raises(ModuleNotFoundError):
-            with get_readable_fileobj(bad_compressed, encoding="binary") as f:
-                f.read()
-    else:
-        with get_readable_fileobj(bad_compressed, encoding="binary") as f:
-            assert f.read().rstrip().endswith(b"invalid")
 
 
 @pytest.mark.filterwarnings("ignore:unclosed:ResourceWarning")
@@ -2141,6 +2120,9 @@ def test_transport_cache_via_zip(temp_cache, valid_urls):
 
 
 @pytest.mark.filterwarnings("ignore:unclosed:ResourceWarning")
+@pytest.mark.skipif(
+    sys.platform == "emscripten", reason="multiprocessing not supported on emscripten"
+)
 def test_download_parallel_respects_pkgname(temp_cache, valid_urls):
     a = str(uuid4())
 
